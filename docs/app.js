@@ -4,6 +4,46 @@ const API_URL = 'https://api.github.com/repos/ns3app/ns3/releases/latest';
 const primaryButton = document.querySelector('#download-button');
 const cardButton = document.querySelector('#card-download');
 const status = document.querySelector('#release-status');
+const themeToggle = document.querySelector('#theme-toggle');
+
+function readSavedTheme() {
+  try {
+    const theme = localStorage.getItem('ns3-theme');
+    return theme === 'dark' || theme === 'light' ? theme : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function setTheme(theme, persist = false) {
+  document.documentElement.dataset.theme = theme;
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme === 'dark' ? '#111812' : '#f4f3ed');
+  document.querySelector('#theme-favicon')?.setAttribute('href', theme === 'dark' ? 'assets/ns3-logo-dark.png' : 'assets/ns3-logo-light.png');
+  document.querySelectorAll('.brand-logo').forEach((logo) => {
+    const nextSource = theme === 'dark' ? logo.dataset.dark : logo.dataset.light;
+    if (nextSource && logo.getAttribute('src') !== nextSource) logo.setAttribute('src', nextSource);
+  });
+  if (themeToggle) {
+    const nextTheme = theme === 'dark' ? 'light' : 'dark';
+    themeToggle.setAttribute('aria-label', `Switch to ${nextTheme} theme`);
+    themeToggle.title = `Switch to ${nextTheme} theme`;
+    themeToggle.setAttribute('aria-pressed', String(theme === 'dark'));
+  }
+  if (persist) {
+    try { localStorage.setItem('ns3-theme', theme); } catch (_) {}
+  }
+}
+
+function setupTheme() {
+  const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
+  setTheme(readSavedTheme() || (systemTheme.matches ? 'dark' : 'light'));
+  themeToggle?.addEventListener('click', () => {
+    setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark', true);
+  });
+  systemTheme.addEventListener?.('change', (event) => {
+    if (!readSavedTheme()) setTheme(event.matches ? 'dark' : 'light');
+  });
+}
 
 function addMotion() {
   if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
@@ -126,5 +166,6 @@ async function loadRelease() {
   }
 }
 
+setupTheme();
 addMotion();
 loadRelease();

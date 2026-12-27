@@ -209,6 +209,98 @@ h1 em, h2 em {
 .footer a { transition: transform .3s var(--spring), color .25s ease; }
 .footer a:hover { transform: translateY(-2px); color: #547746; }
 
+.brand img.brand-logo,
+.download-card-top img.brand-logo {
+  width: 88px;
+  height: 42px;
+  flex: 0 0 auto;
+  object-fit: contain;
+  border-radius: 0;
+  transition: opacity .2s ease;
+}
+.footer-brand img.brand-logo { width: 68px; height: 32px; }
+.theme-toggle {
+  display: grid;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  place-items: center;
+  color: #425a3d;
+  background: #e8ebdf;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  cursor: pointer;
+  transition: transform .35s var(--spring), color .25s ease, background .25s ease, border-radius .35s var(--spring);
+}
+.theme-toggle:hover { transform: rotate(-8deg) scale(1.08); border-radius: 50%; }
+.theme-toggle svg { width: 21px; height: 21px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
+.theme-toggle .moon-icon { display: none; }
+body, .topbar, .feature-strip, .download-band, .download-card {
+  transition: color .3s ease, background-color .35s ease, border-color .3s ease;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ink: #edf3e9;
+  --muted: #b0bdb1;
+  --paper: #111812;
+  --green: #193425;
+  --line: rgba(232, 243, 231, .18);
+}
+:root[data-theme="dark"] body {
+  color: var(--ink);
+  background-color: var(--paper);
+  background-image: radial-gradient(ellipse at 6% 10%, rgba(83, 117, 67, .2), transparent 30%),
+                    radial-gradient(ellipse at 93% 35%, rgba(126, 73, 58, .16), transparent 25%);
+}
+:root[data-theme="dark"] .topbar { background: rgba(17, 24, 18, .82); }
+:root[data-theme="dark"] .topbar::before { border-bottom-color: rgba(236, 244, 233, .09); }
+:root[data-theme="dark"] .topbar nav a,
+:root[data-theme="dark"] .footer a,
+:root[data-theme="dark"] .brand,
+:root[data-theme="dark"] .text-link { color: var(--ink); }
+:root[data-theme="dark"] .nav-github { background: rgba(255, 255, 255, .045); }
+:root[data-theme="dark"] .nav-github:hover { background: rgba(255, 255, 255, .11); }
+:root[data-theme="dark"] .eyebrow,
+:root[data-theme="dark"] .intro,
+:root[data-theme="dark"] .release-status,
+:root[data-theme="dark"] .hero-meta { color: #c0cbbf; }
+:root[data-theme="dark"] .hero-meta b { color: #f5f8f2; }
+:root[data-theme="dark"] .live-dot { background: #c9e874; box-shadow: 0 0 0 4px rgba(201, 232, 116, .16); }
+:root[data-theme="dark"] h1 em,
+:root[data-theme="dark"] h2 em { background-image: linear-gradient(105deg, #d9f45b 5%, #a8d58b 43%, #e3a6c8 85%); }
+:root[data-theme="dark"] .download-button { color: #182219; background: #d9f45b; }
+:root[data-theme="dark"] .download-button:hover { background: #c6e244; }
+:root[data-theme="dark"] .download-button small { color: #40543a; }
+:root[data-theme="dark"] .button-arrow { color: #40543a; }
+:root[data-theme="dark"] .feature-strip { background: linear-gradient(145deg, #19251c 0%, #211f28 55%, #2b211d 100%); }
+:root[data-theme="dark"] .feature-library { background: #293b2c; }
+:root[data-theme="dark"] .feature-offline { background: #402a25; }
+:root[data-theme="dark"] .feature-expressive { background: #37293c; }
+:root[data-theme="dark"] .feature { border-color: rgba(238, 246, 233, .08); }
+:root[data-theme="dark"] .feature p { color: #d0d9ce; }
+:root[data-theme="dark"] .feature-index { color: #b5c3b1; }
+:root[data-theme="dark"] .feature:hover .feature-index { color: #e2f0cf; }
+:root[data-theme="dark"] .feature-icon { color: #edf5e8; background: rgba(255, 255, 255, .12); }
+:root[data-theme="dark"] .feature:hover .feature-icon { background: rgba(255, 255, 255, .2); }
+:root[data-theme="dark"] .download-band { background: #14291d; }
+:root[data-theme="dark"] .download-card {
+  color: #eef4eb;
+  background: #202b23;
+  border: 1px solid rgba(236, 246, 233, .12);
+}
+:root[data-theme="dark"] .download-card-top { border-bottom-color: rgba(236, 246, 233, .13); }
+:root[data-theme="dark"] .download-card-top div span,
+:root[data-theme="dark"] .download-card-info span,
+:root[data-theme="dark"] .download-note { color: #afbeae; }
+:root[data-theme="dark"] .stable-tag { color: #daf2c9; background: #314735; }
+:root[data-theme="dark"] .card-download { color: #162116; background: #d9f45b; }
+:root[data-theme="dark"] .card-download:hover { background: #c6e244; }
+:root[data-theme="dark"] .footer > span { color: #b0bdb1; }
+:root[data-theme="dark"] .theme-toggle { color: #e4f1c5; background: #29382b; }
+:root[data-theme="dark"] .theme-toggle .sun-icon { display: none; }
+:root[data-theme="dark"] .theme-toggle .moon-icon { display: block; }
+
 .motion-ready .reveal { opacity: 0; filter: blur(5px); transition: opacity .75s var(--smooth), transform .8s var(--spring), filter .7s ease; transition-delay: var(--reveal-delay, 0ms); }
 .motion-ready .reveal-up { transform: translateY(32px) scale(.98); }
 .motion-ready .reveal-left { transform: translateX(-34px) rotate(-1deg); }

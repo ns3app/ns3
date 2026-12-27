@@ -1,12 +1,20 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="light">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#f4f3ed" />
     <meta name="description" content="Get ns3 for Android. Your music, your library, your way." />
     <title>ns3 — music, in your hands</title>
-    <link rel="icon" type="image/png" href="https://raw.githubusercontent.com/ns3app/ns3/main/app/assets/images/logo-transparent.png" />
+    <script>
+      try {
+        const savedTheme = localStorage.getItem('ns3-theme');
+        document.documentElement.dataset.theme = savedTheme === 'dark' || savedTheme === 'light'
+          ? savedTheme
+          : (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+      } catch (_) {}
+    </script>
+    <link id="theme-favicon" rel="icon" type="image/png" href="assets/ns3-logo-light.png" />
     <link rel="stylesheet" href="styles.css" />
     <link rel="stylesheet" href="motion.css" />
     <script src="app.js" defer></script>
@@ -14,13 +22,16 @@
   <body>
     <header class="topbar wrap">
       <a class="brand" href="#top" aria-label="ns3 home">
-        <img src="https://raw.githubusercontent.com/ns3app/ns3/main/app/assets/images/logo-transparent.png" alt="" width="42" height="42" />
-        <span>ns3</span>
+        <img class="brand-logo" src="assets/ns3-logo-light.png" data-light="assets/ns3-logo-light.png" data-dark="assets/ns3-logo-dark.png" alt="ns3" width="88" height="42" />
       </a>
       <nav aria-label="Main navigation">
         <a href="#features">Features</a>
         <a href="#about">About</a>
         <a class="nav-github" href="https://github.com/ns3app/ns3" target="_blank" rel="noreferrer">GitHub <span aria-hidden="true">↗</span></a>
+        <button class="theme-toggle" id="theme-toggle" type="button" aria-label="Switch to dark theme" title="Switch to dark theme">
+          <svg class="sun-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/></svg>
+          <svg class="moon-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 15.2A8.5 8.5 0 0 1 8.8 3.5 8.7 8.7 0 1 0 20.5 15.2Z"/></svg>
+        </button>
       </nav>
     </header>
 
@@ -70,7 +81,7 @@
         <div class="wrap download-inner">
           <div><p class="eyebrow">A fresh start for your listening</p><h2>Ready when<br /><em>you are.</em></h2><p class="download-copy">Get the newest ns3 Android release and bring your music along.</p></div>
           <div class="download-card">
-            <div class="download-card-top"><img src="https://raw.githubusercontent.com/ns3app/ns3/main/app/assets/images/logo-transparent.png" alt="" width="54" height="54" /><div><b>ns3 for Android</b><span id="version-label">Latest stable release</span></div><span class="stable-tag">STABLE</span></div>
+            <div class="download-card-top"><img class="brand-logo" src="assets/ns3-logo-light.png" data-light="assets/ns3-logo-light.png" data-dark="assets/ns3-logo-dark.png" alt="ns3" width="88" height="42" /><div><b>ns3 for Android</b><span id="version-label">Latest stable release</span></div><span class="stable-tag">STABLE</span></div>
             <div class="download-card-info"><span>Package</span><b>com.music.ns3</b><span>Platform</span><b>Android · ARM64</b><span>Release</span><b id="release-date">Checking GitHub…</b></div>
             <a class="card-download" id="card-download" href="https://github.com/ns3app/ns3/releases" target="_blank" rel="noreferrer"><span id="card-download-label">View releases</span><span aria-hidden="true">↗</span></a>
             <p class="download-note">Downloads are hosted on GitHub Releases.</p>
@@ -79,6 +90,6 @@
       </section>
     </main>
 
-    <footer class="footer wrap"><a class="brand footer-brand" href="#top"><img src="https://raw.githubusercontent.com/ns3app/ns3/main/app/assets/images/logo-transparent.png" alt="" width="32" height="32" /><span>ns3</span></a><span>Made with care by Issan Naik.</span><a href="https://github.com/ns3app/ns3" target="_blank" rel="noreferrer">Open source on GitHub ↗</a></footer>
+    <footer class="footer wrap"><a class="brand footer-brand" href="#top" aria-label="ns3 home"><img class="brand-logo" src="assets/ns3-logo-light.png" data-light="assets/ns3-logo-light.png" data-dark="assets/ns3-logo-dark.png" alt="ns3" width="68" height="32" /></a><span>Made with care by Issan Naik.</span><a href="https://github.com/ns3app/ns3" target="_blank" rel="noreferrer">Open source on GitHub ↗</a></footer>
   </body>
 </html>
