@@ -1,0 +1,659 @@
+use std::{
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use hmac::{Hmac, KeyInit, Mac};
+use md5::Md5;
+use rquickjs::{Ctx, Function, Value as JsValue};
+use serde_json::{Map, Value, json};
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
+
+use crate::{
+    env::{Env, lock},
+    error::{Ns3Error, Result},
+    host::format_js_error,
+};
+
+/// Install the native functions used by `prelude.js`.
+pub fn install(ctx: &Ctx<'_>, env: Arc<Env>) -> rquickjs::Result<()> {
+    let globals = ctx.globals();
+
+    {
+        let env = env.clone();
+        globals.set(
+            "__native_http",
+            Function::new(
+                ctx.clone(),
+                move |method: String,
+                      url: String,
+                      body: Option<String>,
+                      headers_json: String|
+                      -> String {
+                    match http_request(&env, &method, &url, body, &headers_json) {
+                        Ok(value) => value.to_string(),
+                        Err(error) => json!({ "error": error.to_string() }).to_string(),
+                    }
+                },
+            ),
+        )?;
+    }
+
+    {
+        let env = env.clone();
+        globals.set(
+            "__native_clear_cookies",
+            Function::new(ctx.clone(), move || {
+                env.cookies.clear();
+            }),
+        )?;
+    }
+
+    {
+        let env = env.clone();
+        globals.set(
+            "__native_storage",
+            Function::new(
+                ctx.clone(),
+                move |op: String, key: String, value: Option<String>| -> Option<String> {
+                    match op.as_str() {
+                        "get" => lock(&env.storage).get(&key).map(Value::to_string),
+                        "set" => {
+                            let parsed = value
+                                .and_then(|text| serde_json::from_str(&text).ok())
+                                .unwrap_or(Value::Null);
+                            lock(&env.storage).insert(key, parsed);
+                            if let Err(error) = env.save_storage() {
+                                log_line(&env, "error", &format!("storage save failed: {error}"));
+                            }
+                            None
+                        }
+                        "remove" => {
+                            lock(&env.storage).remove(&key);
+                            if let Err(error) = env.save_storage() {
+                                log_line(&env, "error", &format!("storage save failed: {error}"));
+                            }
+                            None
+                        }
+                        _ => None,
+                    }
+                },
+            ),
+        )?;
+    }
+
+    {
+        let env = env.clone();
+        globals.set(
+            "__native_credentials",
+            Function::new(
+                ctx.clone(),
+                move |op: String, key: String, value: Option<String>| -> Option<String> {
+                    match op.as_str() {
+                        "get" => lock(&env.credentials).get(&key).map(Value::to_string),
+                        "has" => lock(&env.credentials).get(&key).map(|_| "true".to_string()),
+                        "set" => {
+                            let parsed = value
+                                .and_then(|text| serde_json::from_str(&text).ok())
+                                .unwrap_or(Value::Null);
+                            lock(&env.credentials).insert(key, parsed);
+                            if let Err(error) = env.save_credentials() {
+                                log_line(
+                                    &env,
+                                    "error",
+                                    &format!("credentials save failed: {error}"),
+                                );
+                            }
+                            None
+                        }
+                        "remove" => {
+                            lock(&env.credentials).remove(&key);
+                            if let Err(error) = env.save_credentials() {
+                                log_line(
+                                    &env,
+                                    "error",
+                                    &format!("credentials save failed: {error}"),
+                                );
+                            }
+                            None
+                        }
+                        _ => None,
+                    }
+                },
+            ),
+        )?;
+    }
+
+    install_file_native(ctx, env.clone())?;
+
+    {
+        let env = env.clone();
+        globals.set(
+            "__native_log",
+            Function::new(ctx.clone(), move |level: String, message: String| {
+                log_line(&env, &level, &message);
+            }),
+        )?;
+    }
+
+    globals.set(
+        "__native_crypto",
+        Function::new(
+            ctx.clone(),
+            |op: String, data: String, key: String| -> String {
+                crypto(&op, &data, &key).unwrap_or_default()
+            },
+        ),
+    )?;
+
+    globals.set(
+        "__native_gobackend",
+        Function::new(ctx.clone(), |op: String, args_json: String| -> String {
+            gobackend(&op, &args_json)
+        }),
+    )?;
+
+    {
+        let env = env.clone();
+        globals.set(
+            "__native_auth",
+            Function::new(
+                ctx.clone(),
+                move |op: String, args_json: String| -> String {
+                    crate::auth::auth_op(&env, &op, &args_json)
+                        .unwrap_or_else(|error| json!({ "error": error.to_string() }).to_string())
+                },
+            ),
+        )?;
+    }
+
+    Ok(())
+}
+
+fn install_file_native<'js>(ctx: &Ctx<'js>, env: Arc<Env>) -> rquickjs::Result<()> {
+    let globals = ctx.globals();
+    globals.set(
+        "__native_file",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  op: String,
+                  path: String,
+                  data: Option<String>,
+                  on_progress: Option<Function<'js>>|
+                  -> String {
+                match file_op(&env, &ctx, &op, &path, data, on_progress.as_ref()) {
+                    Ok(value) => value.to_string(),
+                    Err(error) => json!({ "error": error.to_string() }).to_string(),
+                }
+            },
+        ),
+    )?;
+    Ok(())
+}
+
+/* ==========================================================================
+ * HTTP
+ * ========================================================================*/
+
+fn http_request(
+    env: &Env,
+    method: &str,
+    url: &str,
+    body: Option<String>,
+    headers_json: &str,
+) -> Result<Value> {
+    check_domain(env, url)?;
+
+    let method = reqwest::Method::from_bytes(method.as_bytes())
+        .map_err(|_| Ns3Error::new(format!("invalid HTTP method: {method}")))?;
+
+    let headers: Map<String, Value> = serde_json::from_str(headers_json).unwrap_or_default();
+    let mut request = env
+        .client
+        .request(method, url)
+        .timeout(Duration::from_secs(30));
+
+    for (key, value) in headers {
+        if let Some(text) = value.as_str() {
+            request = request.header(key, text);
+        }
+    }
+    if let Some(body) = body {
+        request = request.body(body);
+    }
+
+    let response = request.send()?;
+    validate_redirect_response(env, url, &response)?;
+    let status = response.status();
+    let response_headers = response.headers().clone();
+    let text = response.text()?;
+
+    let mut header_map = Map::new();
+    for (name, value) in response_headers.iter() {
+        let key = name.as_str().to_string();
+        let value = value.to_str().unwrap_or("").to_string();
+        match header_map.get_mut(&key) {
+            Some(existing) if existing.is_array() => {
+                if let Some(array) = existing.as_array_mut() {
+                    array.push(Value::String(value));
+                }
+            }
+            Some(existing) => {
+                let previous = existing.take();
+                *existing = json!([previous, value]);
+            }
+            None => {
+                header_map.insert(key, Value::String(value));
+            }
+        }
+    }
+
+    Ok(json!({
+        "statusCode": status.as_u16(),
+        "status": status.as_u16(),
+        "ok": status.is_success(),
+        "body": text,
+        "headers": header_map,
+    }))
+}
+
+/// reqwest's redirect layer skips its policy when a `Location` value cannot be
+/// converted to an HTTP URI (for example `file:///...`). Reject any redirect
+/// response that survives to this point so non-HTTP schemes and disallowed
+/// hosts can never be silently returned to an extension.
+fn validate_redirect_response(
+    env: &Env,
+    base_url: &str,
+    response: &reqwest::blocking::Response,
+) -> Result<()> {
+    if !response.status().is_redirection() {
+        return Ok(());
+    }
+    let Some(location) = response.headers().get(reqwest::header::LOCATION) else {
+        return Ok(());
+    };
+    let location = location
+        .to_str()
+        .map_err(|_| Ns3Error::new("redirect with invalid Location header"))?;
+    let next = reqwest::Url::parse(base_url)
+        .and_then(|base| base.join(location))
+        .map_err(|error| Ns3Error::new(format!("invalid redirect Location: {error}")))?;
+    match next.scheme() {
+        "http" | "https" => {}
+        scheme => {
+            return Err(Ns3Error::new(format!(
+                "redirect to unsupported URL scheme `{scheme}`"
+            )));
+        }
+    }
+    let host = next.host_str().unwrap_or("").to_lowercase();
+    if !env.manifest.allows_domain(&host) {
+        return Err(Ns3Error::new(format!(
+            "redirect to disallowed domain `{host}` (network access denied)"
+        )));
+    }
+    Err(Ns3Error::new(format!(
+        "redirect was not followed (status {}): too many redirects or invalid Location",
+        response.status().as_u16()
+    )))
+}
+
+fn check_domain(env: &Env, url: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|error| Ns3Error::new(format!("invalid URL {url}: {error}")))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        scheme => {
+            return Err(Ns3Error::new(format!(
+                "Permission denied for URL scheme {scheme}"
+            )));
+        }
+    }
+    let host = parsed.host_str().unwrap_or("").to_lowercase();
+    if env.manifest.allows_domain(&host) {
+        Ok(())
+    } else {
+        Err(Ns3Error::new(format!(
+            "Permission denied for domain {host} (network access denied)"
+        )))
+    }
+}
+
+/* ==========================================================================
+ * File API
+ * ========================================================================*/
+
+fn file_op<'js>(
+    env: &Env,
+    ctx: &Ctx<'js>,
+    op: &str,
+    path: &str,
+    data: Option<String>,
+    on_progress: Option<&Function<'js>>,
+) -> Result<Value> {
+    if !env.manifest.permissions.file {
+        return Err(Ns3Error::new(
+            "file access denied: extension does not have 'file' permission",
+        ));
+    }
+
+    match op {
+        "exists" => {
+            let path = env.resolve_path(path)?;
+            Ok(json!({ "exists": path.exists() }))
+        }
+        "read" => {
+            let path = env.resolve_path(path)?;
+            Ok(json!({ "data": fs::read_to_string(path)? }))
+        }
+        "write" => {
+            let path = env.resolve_path(path)?;
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&path, data.unwrap_or_default())?;
+            Ok(json!({ "success": true }))
+        }
+        "delete" => {
+            let path = env.resolve_path(path)?;
+            if path.exists() {
+                fs::remove_file(path)?;
+            }
+            Ok(json!({ "success": true }))
+        }
+        "download" => {
+            let options: Value = serde_json::from_str(&data.unwrap_or_else(|| "{}".to_string()))
+                .unwrap_or_else(|_| json!({}));
+            let url = options
+                .get("url")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Ns3Error::new("missing download url"))?;
+            check_domain(env, url)?;
+
+            let target = env.resolve_path(path)?;
+            let mut request = env.client.get(url);
+            if let Some(headers) = options.get("headers").and_then(Value::as_object) {
+                for (key, value) in headers {
+                    if let Some(text) = value.as_str() {
+                        request = request.header(key, text);
+                    }
+                }
+            }
+            let mut response = request.send()?;
+            validate_redirect_response(env, url, &response)?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(Ns3Error::new(format!(
+                    "download failed: HTTP {}",
+                    status.as_u16()
+                )));
+            }
+            let total = response.content_length();
+            let (partial, mut file) = PartialFile::create(&target)?;
+            let mut buffer = vec![0u8; 64 * 1024];
+            let mut received: u64 = 0;
+            let mut failure: Option<Ns3Error> = None;
+
+            loop {
+                match response.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        if let Err(error) = file.write_all(&buffer[..count]) {
+                            failure = Some(error.into());
+                            break;
+                        }
+                        received += count as u64;
+                        if let Some(callback) = on_progress {
+                            match callback
+                                .call::<_, JsValue>((received as f64, total.unwrap_or(0) as f64))
+                            {
+                                Ok(value) => {
+                                    if value.as_bool() == Some(false) {
+                                        failure = Some(Ns3Error::new("download cancelled"));
+                                        break;
+                                    }
+                                }
+                                Err(error) => {
+                                    failure = Some(Ns3Error::new(format!(
+                                        "download progress callback failed: {}",
+                                        format_js_error(ctx, error)
+                                    )));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        failure = Some(error.into());
+                        break;
+                    }
+                }
+            }
+
+            if let Err(error) = file.flush() {
+                if failure.is_none() {
+                    failure = Some(error.into());
+                }
+            }
+            drop(file);
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            partial.commit(&target)?;
+            Ok(json!({ "success": true, "file_path": target.to_string_lossy() }))
+        }
+        _ => Err(Ns3Error::new(format!("unknown file operation: {op}"))),
+    }
+}
+
+static DOWNLOAD_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Tracks a `.part` temporary download file so failures/cancellation remove it.
+struct PartialFile {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl PartialFile {
+    fn create(target: &Path) -> Result<(Self, fs::File)> {
+        let parent = target
+            .parent()
+            .ok_or_else(|| Ns3Error::new("invalid download path"))?;
+        fs::create_dir_all(parent)?;
+        let base = target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("download");
+        let counter = DOWNLOAD_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp_path = parent.join(format!(".{base}.{}.{}.part", std::process::id(), counter));
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        Ok((
+            Self {
+                path: temp_path,
+                committed: false,
+            },
+            file,
+        ))
+    }
+
+    fn commit(mut self, target: &Path) -> Result<()> {
+        fs::rename(&self.path, target)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/* ==========================================================================
+ * Logging
+ * ========================================================================*/
+
+fn debug_enabled(env: &Env) -> bool {
+    env.debug_enabled()
+}
+
+fn log_line(env: &Env, level: &str, message: &str) {
+    if debug_enabled(env) || level == "warn" || level == "error" {
+        eprintln!("[{}] [{}] {}", env.manifest.name, level, message);
+    }
+    let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    let line = format!("{stamp} {level}: {message}\n");
+    let path = env.data_dir.join("ns3.log");
+    // Keep the extension log bounded so it can never grow without limit.
+    if let Ok(metadata) = fs::metadata(&path) {
+        if metadata.len() > 1024 * 1024 {
+            let backup = env.data_dir.join("ns3.log.1");
+            let _ = fs::remove_file(&backup);
+            let _ = fs::rename(&path, &backup);
+        }
+    }
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+/* ==========================================================================
+ * Crypto
+ * ========================================================================*/
+
+fn crypto(op: &str, data: &str, key: &str) -> Option<String> {
+    match op {
+        "md5" => {
+            let mut hasher = Md5::new();
+            hasher.update(data.as_bytes());
+            Some(hex(&hasher.finalize()))
+        }
+        "sha256" => {
+            let mut hasher = Sha256::new();
+            hasher.update(data.as_bytes());
+            Some(hex(&hasher.finalize()))
+        }
+        "hmacSHA256" | "hmacSHA256B64" => {
+            let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).ok()?;
+            mac.update(data.as_bytes());
+            let result = mac.finalize().into_bytes();
+            if op.ends_with("B64") {
+                Some(B64.encode(result))
+            } else {
+                Some(hex(&result))
+            }
+        }
+        "hmacSHA1B64" => {
+            let key_bytes = B64.decode(key).ok()?;
+            let data_bytes = B64.decode(data).ok()?;
+            let mut mac = Hmac::<Sha1>::new_from_slice(&key_bytes).ok()?;
+            mac.update(&data_bytes);
+            Some(B64.encode(mac.finalize().into_bytes()))
+        }
+        _ => None,
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const CHARS: &[u8] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(CHARS[(byte >> 4) as usize] as char);
+        out.push(CHARS[(byte & 15) as usize] as char);
+    }
+    out
+}
+
+/* ==========================================================================
+ * Go backend helpers
+ * ========================================================================*/
+
+fn gobackend(op: &str, args_json: &str) -> String {
+    let args: Value = serde_json::from_str(args_json).unwrap_or_else(|_| json!([]));
+    let list = args.as_array().cloned().unwrap_or_default();
+
+    match op {
+        "sanitize" => sanitize_filename(list.first().and_then(Value::as_str).unwrap_or("audio")),
+        "localTime" => local_time().to_string(),
+        "buildFilename" => {
+            let template = list.first().and_then(Value::as_str).unwrap_or("");
+            let metadata = list.get(1).cloned().unwrap_or_else(|| json!({}));
+            build_filename(template, &metadata)
+        }
+        _ => json!({ "error": format!("unknown gobackend operation: {op}") }).to_string(),
+    }
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for character in name.chars() {
+        match character {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => out.push('_'),
+            c if c.is_control() => out.push('_'),
+            c => out.push(c),
+        }
+    }
+    let trimmed = out.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "audio".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn local_time() -> Value {
+    use chrono::{Datelike, Local, Timelike};
+
+    let now = Local::now();
+    let offset_seconds = now.offset().local_minus_utc();
+    json!({
+        "year": now.year(),
+        "month": now.month(),
+        "day": now.day(),
+        "hour": now.hour(),
+        "minute": now.minute(),
+        "second": now.second(),
+        "weekday": now.weekday().num_days_from_sunday(),
+        "offsetMinutes": -(offset_seconds / 60),
+        "timezone": std::env::var("TZ").unwrap_or_else(|_| "Local".to_string()),
+        "timestamp": now.timestamp(),
+    })
+}
+
+fn build_filename(template: &str, metadata: &Value) -> String {
+    let chars: Vec<char> = template.chars().collect();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '{' {
+            if let Some(end) = chars[index..].iter().position(|c| *c == '}') {
+                let key: String = chars[index + 1..index + end].iter().collect();
+                if let Some(value) = metadata.get(&key) {
+                    out.push_str(&match value {
+                        Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    });
+                    index += end + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    sanitize_filename(&out)
+}

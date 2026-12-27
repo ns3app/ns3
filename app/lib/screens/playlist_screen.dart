@@ -1,0 +1,343 @@
+import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
+
+import '../models.dart';
+import '../play.dart';
+import '../services/library_store.dart';
+import '../services/player_controller.dart';
+import '../widgets/common.dart';
+import '../widgets/cover_art.dart';
+import '../widgets/download_actions.dart';
+import '../widgets/playing_bars.dart';
+import '../widgets/track_menu.dart';
+
+/// Detail screen for a user-created local playlist.
+class PlaylistScreen extends StatelessWidget {
+  final String playlistId;
+
+  const PlaylistScreen({super.key, required this.playlistId});
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        LibraryStore.instance,
+        PlayerController.instance,
+      ]),
+      builder: (context, _) {
+        final playlist = LibraryStore.instance.playlistById(playlistId);
+        if (playlist == null) {
+          return Scaffold(
+            appBar: AppBar(title: const Text('Playlist')),
+            body: const EmptyState(
+              icon: Icons.queue_music_rounded,
+              title: 'Playlist not found',
+            ),
+          );
+        }
+
+        final theme = Theme.of(context);
+        final scheme = theme.colorScheme;
+        final tracks = playlist.tracks;
+        final cover = tracks.isNotEmpty ? tracks.first.images : '';
+        final totalLabel = formatTotalDuration(tracks);
+        final playingId = PlayerController.instance.current?.id;
+        final messenger = ScaffoldMessenger.maybeOf(context);
+
+        return Scaffold(
+          appBar: AppBar(
+            title: Text(playlist.name, overflow: TextOverflow.ellipsis),
+            actions: [
+              PopupMenuButton<String>(
+                onSelected: (action) async {
+                  if (action == 'download_all') {
+                    await downloadTracksFromUi(
+                      context,
+                      tracks,
+                      label: playlist.name,
+                    );
+                  } else if (action == 'rename') {
+                    await showRenamePlaylistDialog(context, playlist);
+                  } else if (action == 'delete') {
+                    final confirm = await showDialog<bool>(
+                      context: context,
+                      builder: (dialogCtx) => AlertDialog(
+                        title: const Text('Delete playlist?'),
+                        content: Text(
+                          'Delete "${playlist.name}" from your library?',
+                        ),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(dialogCtx, false),
+                            child: const Text('Cancel'),
+                          ),
+                          FilledButton(
+                            onPressed: () => Navigator.pop(dialogCtx, true),
+                            child: const Text('Delete'),
+                          ),
+                        ],
+                      ),
+                    );
+                    if (confirm == true) {
+                      await LibraryStore.instance.deletePlaylist(playlist.id);
+                      if (context.mounted) Navigator.of(context).pop();
+                    }
+                  }
+                },
+                itemBuilder: (_) => [
+                  if (tracks.any((track) => !track.id.startsWith('local:')))
+                    const PopupMenuItem(
+                      value: 'download_all',
+                      child: Row(
+                        children: [
+                          Icon(Icons.download_rounded, size: 20),
+                          SizedBox(width: 12),
+                          Text('Download all'),
+                        ],
+                      ),
+                    ),
+                  const PopupMenuItem(
+                    value: 'rename',
+                    child: Row(
+                      children: [
+                        Icon(Icons.edit_rounded, size: 20),
+                        SizedBox(width: 12),
+                        Text('Rename'),
+                      ],
+                    ),
+                  ),
+                  const PopupMenuItem(
+                    value: 'delete',
+                    child: Row(
+                      children: [
+                        Icon(Icons.delete_outline_rounded, size: 20),
+                        SizedBox(width: 12),
+                        Text('Delete'),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          body: Stack(
+            children: [
+              if (cover.isNotEmpty)
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  height: 280,
+                  child: ClipRect(
+                    child: RepaintBoundary(
+                      child: ArtworkBackdrop(url: cover, blur: 52),
+                    ),
+                  ),
+                ),
+              if (tracks.isEmpty)
+                const EmptyState(
+                  icon: Icons.music_note_rounded,
+                  title: 'No songs in this playlist',
+                  subtitle:
+                      'Use any song\'s 3-dot menu and choose "Add to playlist"',
+                )
+              else
+                ReorderableListView.builder(
+                  padding: EdgeInsets.only(
+                    bottom: MediaQuery.paddingOf(context).bottom + 32,
+                  ),
+                  onReorder: (oldIndex, newIndex) => LibraryStore.instance
+                      .reorderPlaylistTrack(playlist.id, oldIndex, newIndex),
+                  buildDefaultDragHandles: false,
+                  header: Padding(
+                    padding: const EdgeInsets.fromLTRB(24, 12, 24, 20),
+                    child: Column(
+                      children: [
+                        CoverArt(
+                          url: cover,
+                          size: 164,
+                          radius: 26,
+                          elevated: true,
+                          fallback: Icons.queue_music_rounded,
+                        ),
+                        const SizedBox(height: 16),
+                        Text(
+                          playlist.name,
+                          textAlign: TextAlign.center,
+                          style: theme.textTheme.headlineSmall?.copyWith(
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          '${tracks.length} '
+                          '${tracks.length == 1 ? 'song' : 'songs'}'
+                          '${totalLabel.isNotEmpty ? ' • $totalLabel' : ''}',
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                        const SizedBox(height: 16),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: FilledButton.icon(
+                                onPressed: () => playTrack(
+                                  context,
+                                  tracks.first,
+                                  queue: tracks,
+                                  index: 0,
+                                  contextLabel: 'Playlist • ${playlist.name}',
+                                ),
+                                icon: const Icon(Icons.play_arrow_rounded),
+                                label: const Text('Play all'),
+                                style: FilledButton.styleFrom(
+                                  minimumSize: const Size.fromHeight(48),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: FilledButton.tonalIcon(
+                                onPressed: () {
+                                  final c = PlayerController.instance;
+                                  if (!c.shuffle) c.toggleShuffle();
+                                  final idx = math.Random().nextInt(
+                                    tracks.length,
+                                  );
+                                  playTrack(
+                                    context,
+                                    tracks[idx],
+                                    queue: tracks,
+                                    index: idx,
+                                    contextLabel: 'Playlist • ${playlist.name}',
+                                  );
+                                },
+                                icon: const Icon(Icons.shuffle_rounded),
+                                label: const Text('Shuffle'),
+                                style: FilledButton.styleFrom(
+                                  minimumSize: const Size.fromHeight(48),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                  itemCount: tracks.length,
+                  itemBuilder: (context, index) {
+                    final track = tracks[index];
+                    final isCurrent = playingId == track.id;
+                    return Dismissible(
+                      key: ValueKey('pl-${playlist.id}-${track.id}-$index'),
+                      direction: DismissDirection.endToStart,
+                      background: Container(
+                        alignment: Alignment.centerRight,
+                        padding: const EdgeInsets.only(right: 20),
+                        color: scheme.errorContainer,
+                        child: Icon(
+                          Icons.delete_outline_rounded,
+                          color: scheme.onErrorContainer,
+                        ),
+                      ),
+                      onDismissed: (_) {
+                        LibraryStore.instance.removeTrackFromPlaylist(
+                          playlist.id,
+                          index,
+                        );
+                        messenger
+                          ?..clearSnackBars()
+                          ..showSnackBar(
+                            SnackBar(
+                              content: Text('Removed "${track.name}"'),
+                              action: SnackBarAction(
+                                label: 'Undo',
+                                onPressed: () {
+                                  LibraryStore.instance.insertTrackIntoPlaylist(
+                                    playlist.id,
+                                    index,
+                                    track,
+                                  );
+                                },
+                              ),
+                            ),
+                          );
+                      },
+                      child: ListTile(
+                        contentPadding: const EdgeInsets.only(
+                          left: 16,
+                          right: 4,
+                        ),
+                        tileColor: isCurrent
+                            ? scheme.secondaryContainer.withValues(alpha: 0.45)
+                            : null,
+                        leading: CoverArt(
+                          url: track.images,
+                          size: 48,
+                          radius: 12,
+                        ),
+                        title: Text(
+                          track.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontWeight:
+                                isCurrent ? FontWeight.w800 : FontWeight.w600,
+                            color: isCurrent ? scheme.primary : null,
+                          ),
+                        ),
+                        subtitle: Text(
+                          track.artists,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            TrackOfflineBadge(track: track),
+                            if (isCurrent)
+                              Padding(
+                                padding: const EdgeInsets.only(right: 4),
+                                child: PlayingBars(
+                                  playing: PlayerController.instance.playing,
+                                  size: 16,
+                                ),
+                              ),
+                            ReorderableDragStartListener(
+                              index: index,
+                              child: const Padding(
+                                padding: EdgeInsets.all(8),
+                                child: Icon(
+                                  Icons.drag_handle_rounded,
+                                  size: 20,
+                                ),
+                              ),
+                            ),
+                            TrackMenuButton(
+                              track: track,
+                              queue: tracks,
+                              index: index,
+                              contextLabel: 'Playlist • ${playlist.name}',
+                            ),
+                          ],
+                        ),
+                        onTap: () => playTrack(
+                          context,
+                          track,
+                          queue: tracks,
+                          index: index,
+                          contextLabel: 'Playlist • ${playlist.name}',
+                        ),
+                      ),
+                    );
+                  },
+                ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
