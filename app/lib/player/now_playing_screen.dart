@@ -3,7 +3,6 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
@@ -19,12 +18,14 @@ import '../services/player_controller.dart';
 import '../widgets/common.dart';
 import '../widgets/cover_art.dart';
 import '../widgets/download_actions.dart';
+import '../widgets/frosted_popup.dart';
 import '../widgets/glow_button.dart';
 import '../widgets/live_lyrics_view.dart';
 import '../widgets/playing_bars.dart';
 import '../widgets/song_details_sheet.dart';
 import '../widgets/track_menu.dart';
 import 'player_sheet_controller.dart';
+import 'rewind_shapes_backdrop.dart';
 
 const Color _kSheetBg = Color(0xFF1C1C1E);
 const Color _kWhite = Color(0xFFFFFFFF);
@@ -60,7 +61,7 @@ TextStyle _amStyle({
   final urdu = _hasUrdu(text);
   return TextStyle(
     color: color,
-    fontFamily: urdu ? 'Noto Sans Arabic' : null,
+    fontFamily: urdu ? 'Noto Sans Arabic' : 'Inter',
     fontFamilyFallback: urdu ? _urduFallback : const ['Noto Sans Arabic'],
     fontSize: urdu ? size + 1.0 : size,
     fontWeight: urdu && weight.value >= FontWeight.w700.value
@@ -132,12 +133,44 @@ class _SharedMorphArtworkState extends State<SharedMorphArtwork>
       animation: Listenable.merge([widget.progress, _playScaleAnim]),
       child: art,
       builder: (context, child) {
-        final t = widget.progress.value;
+        final artP = PlayerSheetController.intervalOf(
+          widget.progress.value,
+          0.0,
+          0.74,
+        );
+        final artSizeT = Curves.easeInOutCubic.transform(
+          PlayerSheetController.intervalOf(artP, 0.0, 0.94),
+        );
+        final arc = math.sin(Curves.easeInOut.transform(artP) * math.pi);
         final target = ui.lerpDouble(0.84, 1.0, _playScaleAnim.value)!;
-        final scale = ui.lerpDouble(1.0, target, t)!;
-        return scale == 1.0
-            ? child!
-            : Transform.scale(scale: scale, child: child);
+        final scale = ui.lerpDouble(1.0, target, artSizeT)!;
+        final radius = ui.lerpDouble(10.0, 20.0, artSizeT)! + 5.0 * arc;
+        final shadowT = Curves.easeOut.transform(artP);
+        // Keep corner clipping and shadow inside Transform.scale so pausing
+        // shrinks the rounded card and its shadow together instead of exposing
+        // sharp square corners inside an unscaled outer ClipRRect.
+        final card = DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(radius),
+            boxShadow: shadowT > 0.01
+                ? [
+                    BoxShadow(
+                      color: Colors.black.withValues(
+                        alpha: 0.40 * shadowT + 0.08 * arc,
+                      ),
+                      blurRadius: 30.0 + 10.0 * arc,
+                      offset: Offset(0, 14.0 * shadowT + 5.0 * arc),
+                    ),
+                  ]
+                : null,
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(radius),
+            clipBehavior: Clip.antiAlias,
+            child: child,
+          ),
+        );
+        return scale == 1.0 ? card : Transform.scale(scale: scale, child: card);
       },
     );
   }
@@ -179,33 +212,43 @@ class NowPlayingScreen extends StatefulWidget {
 class _NowPlayingScreenState extends State<NowPlayingScreen>
     with SingleTickerProviderStateMixin {
   _PlayerMode _mode = _PlayerMode.artwork;
+  _PlayerMode _lastCompactMode = _PlayerMode.lyrics;
   bool _lyricsFullscreen = false;
   double _volume = 0.72;
+  int _skipDirection = 1;
   ArtworkPalette _palette = ArtworkPalette.fallback;
   String _paletteUrl = '';
-  bool _backdropAnimate = false;
 
   // Keeps the bottom Lyrics / Audio Output / Queue glow states alive across
   // Artwork <-> Lyrics <-> Queue layout switches so tap glows finish smoothly.
   final GlobalKey _bottomIconsKey = GlobalKey(debugLabel: 'npBottomIcons');
 
-  late final AnimationController _artModeFadeCtrl = AnimationController(
+  // 0.0 = Artwork mode (hero center), 1.0 = Lyrics / Queue mode (artwork
+  // swept along a curved arc to top-right, title+artist trailing left of it,
+  // quick actions tucking away, controls settling lower, pane rising in).
+  late final AnimationController _modeCtrl = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 200),
-    value: 1.0,
+    duration: const Duration(milliseconds: 560),
+    reverseDuration: const Duration(milliseconds: 460),
+    value: 0.0,
+  );
+
+  static double _stagger(double p, double start, double end, Curve curve) =>
+      curve.transform(PlayerSheetController.intervalOf(p, start, end));
+
+  static final ui.ImageFilter _kNoOpBlur = ui.ImageFilter.blur(
+    sigmaX: 0.0,
+    sigmaY: 0.0,
   );
 
   @override
   void initState() {
     super.initState();
-    _artModeFadeCtrl.addListener(_syncSharedArtOpacity);
+    _modeCtrl.addListener(_syncSharedArtOpacity);
     widget.sheetController.setInnerBackHandler(_handleBack);
-    widget.sheetController.isExpandedNotifier.addListener(_syncBackdropAnimate);
-    widget.playerController.addListener(_syncBackdropAnimate);
     widget.progress.addListener(_onProgressChanged);
     _syncPalette(widget.track.images, notify: false);
     _syncSharedArtOpacity();
-    _syncBackdropAnimate();
     unawaited(_loadVolume());
   }
 
@@ -214,13 +257,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     super.didUpdateWidget(oldWidget);
     if (oldWidget.sheetController != widget.sheetController) {
       oldWidget.sheetController.setInnerBackHandler(null);
-      oldWidget.sheetController.isExpandedNotifier.removeListener(
-        _syncBackdropAnimate,
-      );
       widget.sheetController.setInnerBackHandler(_handleBack);
-      widget.sheetController.isExpandedNotifier.addListener(
-        _syncBackdropAnimate,
-      );
       _syncSharedArtOpacity();
     }
     if (oldWidget.progress != widget.progress) {
@@ -230,45 +267,47 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     if (oldWidget.track.images != widget.track.images) {
       _syncPalette(widget.track.images);
     }
-    if (oldWidget.playerController != widget.playerController) {
-      oldWidget.playerController.removeListener(_syncBackdropAnimate);
-      widget.playerController.addListener(_syncBackdropAnimate);
-      _syncBackdropAnimate();
-    }
   }
 
   @override
   void dispose() {
     widget.progress.removeListener(_onProgressChanged);
-    widget.playerController.removeListener(_syncBackdropAnimate);
-    widget.sheetController.isExpandedNotifier.removeListener(
-      _syncBackdropAnimate,
-    );
     widget.sheetController.setInnerBackHandler(null);
-    _artModeFadeCtrl.removeListener(_syncSharedArtOpacity);
-    _artModeFadeCtrl.dispose();
+    _modeCtrl.removeListener(_syncSharedArtOpacity);
+    _modeCtrl.dispose();
     super.dispose();
   }
 
   void _syncSharedArtOpacity() {
-    widget.sheetController.sharedArtworkOpacity.value = _artModeFadeCtrl.value;
+    // Hand off seamlessly from PlayerMorphHost's sharedArtwork (m == 0) to the
+    // local morphing artwork card (m > 0) so the artwork flies smoothly to the
+    // top-right header without ever showing two copies or ghosting on collapse.
+    widget.sheetController.sharedArtworkOpacity.value =
+        _modeCtrl.value <= 0.001 ? 1.0 : 0.0;
   }
 
-  void _syncBackdropAnimate() {
-    final active = widget.sheetController.isExpandedNotifier.value &&
-        widget.playerController.playing &&
-        !widget.playerController.loading;
-    if (active != _backdropAnimate && mounted) {
-      setState(() => _backdropAnimate = active);
+  void _skipNext(PlayerController controller) {
+    if (_skipDirection != 1) {
+      setState(() => _skipDirection = 1);
     }
+    controller.next();
+  }
+
+  void _skipPrevious(PlayerController controller) {
+    if (_skipDirection != -1) {
+      setState(() => _skipDirection = -1);
+    }
+    controller.previous();
   }
 
   void _onProgressChanged() {
     if (widget.progress.value <= 0.01 &&
-        (_mode != _PlayerMode.artwork || _lyricsFullscreen)) {
+        (_mode != _PlayerMode.artwork ||
+            _lyricsFullscreen ||
+            _modeCtrl.value > 0.0)) {
       _mode = _PlayerMode.artwork;
       _lyricsFullscreen = false;
-      _artModeFadeCtrl.value = 1.0;
+      _modeCtrl.value = 0.0;
       if (mounted) {
         setState(() {});
         widget.onArtworkSlotChanged?.call();
@@ -290,10 +329,20 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
 
   void _setMode(_PlayerMode next) {
     if (_mode == next && !_lyricsFullscreen) return;
+    final disableAnim = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     if (next == _PlayerMode.artwork) {
-      _artModeFadeCtrl.forward();
+      if (disableAnim) {
+        _modeCtrl.value = 0.0;
+      } else {
+        _modeCtrl.reverse();
+      }
     } else {
-      _artModeFadeCtrl.reverse();
+      _lastCompactMode = next;
+      if (disableAnim) {
+        _modeCtrl.value = 1.0;
+      } else {
+        _modeCtrl.forward();
+      }
     }
     setState(() {
       _lyricsFullscreen = false;
@@ -347,14 +396,6 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     if (applied == null) {
       await widget.playerController.player.setVolume(safe);
     }
-  }
-
-  void _handleOverscrollDelta(double delta, double travelDistance) {
-    widget.sheetController.handleDragUpdate(delta, travelDistance);
-  }
-
-  void _handleOverscrollEnd(double velocity) {
-    widget.sheetController.handleDragEnd(velocity);
   }
 
   @override
@@ -418,43 +459,92 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     return Stack(
       fit: StackFit.expand,
       children: [
-        // Keep _AppleMeshBackdrop permanently mounted (zero mid-drag state or
-        // ticker allocation spike); painter early-exits when bgAlpha <= 0.005.
+        // Background fades to fully opaque [0.14, 0.52] before any controls
+        // appear, so underlying Home/Library content never bleeds behind text.
         AnimatedBuilder(
           animation: widget.progress,
           builder: (context, _) {
-            final bgAlpha = PlayerSheetController.intervalOf(
-              widget.progress.value,
-              0.18,
-              0.82,
+            final bgAlpha = Curves.easeOutCubic.transform(
+              PlayerSheetController.intervalOf(
+                widget.progress.value,
+                0.14,
+                0.52,
+              ),
             );
-            return _AppleMeshBackdrop(
+            return RewindNowPlayingBackground(
+              trackId: track.id,
               artworkUrl: track.images,
-              palette: _palette,
-              darken: compact || _lyricsFullscreen,
-              animate: _backdropAnimate,
+              isPlaying: bgAlpha > 0.005,
+              skipDirection: _skipDirection,
+              darken: _lyricsFullscreen,
               opacity: bgAlpha,
             );
           },
         ),
 
-        // Controls fade in smoothly [0.42, 0.90] with a subtle 12dp -> 0dp lift
-        // (well clear of the Mini Player, which finishes fading out by t = 0.16).
+        // Smooth tonal veil synced with the Lyrics / Queue morph so the
+        // backdrop dims gracefully over 640ms instead of snapping on tap.
+        IgnorePointer(
+          child: AnimatedBuilder(
+            animation: _modeCtrl,
+            builder: (context, _) {
+              final d = Curves.easeInOutCubic.transform(_modeCtrl.value);
+              if (d <= 0.005 || _lyricsFullscreen) {
+                return const SizedBox.shrink();
+              }
+              return DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      Colors.black.withValues(alpha: 0.18 * d),
+                      Colors.black.withValues(alpha: 0.05 * d),
+                      Colors.black.withValues(alpha: 0.14 * d),
+                    ],
+                    stops: const [0.0, 0.44, 1.0],
+                  ),
+                ),
+                child: const SizedBox.expand(),
+              );
+            },
+          ),
+        ),
+
+        // Controls stay completely hidden until the artwork has landed at its
+        // final hero slot (t >= 0.74) and the background is 100% opaque, then
+        // fade in rising subtly from below their resting positions (28 -> 0dp).
+        // On close they vanish first so the descending artwork never overlaps
+        // title or controls. Visibility keeps the subtree mounted (no stutter).
         AnimatedBuilder(
           animation: widget.progress,
           child: content,
           builder: (context, child) {
-            final t = widget.progress.value;
-            final ctrlT = PlayerSheetController.intervalOf(t, 0.42, 0.90);
-            final slideY = ui.lerpDouble(12.0, 0.0, ctrlT)!;
-            final shifted = slideY == 0.0
+            final t = widget.progress.value.clamp(0.0, 1.0);
+            final visible = t > 0.74;
+            final ctrlT = visible
+                ? Curves.easeOutCubic.transform(
+                    PlayerSheetController.intervalOf(t, 0.74, 0.98),
+                  )
+                : 0.0;
+            final slideY = ui.lerpDouble(28.0, 0.0, ctrlT)!;
+            final shifted = slideY <= 0.05
                 ? child!
-                : Transform.translate(offset: Offset(0, slideY), child: child);
+                : Transform.translate(
+                    offset: Offset(0.0, slideY),
+                    child: child,
+                  );
             return IgnorePointer(
-              ignoring: t < 0.72,
-              child: ctrlT >= 0.999
-                  ? shifted
-                  : Opacity(opacity: ctrlT, child: shifted),
+              ignoring: t < 0.86,
+              child: Visibility(
+                visible: visible,
+                maintainSize: true,
+                maintainAnimation: true,
+                maintainState: true,
+                child: ctrlT >= 0.999
+                    ? shifted
+                    : Opacity(opacity: ctrlT, child: shifted),
+              ),
             );
           },
         ),
@@ -474,21 +564,109 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     bool compact,
     double travelDistance,
   ) {
-    if (compact) {
-      return Column(
-        children: [
-          const SizedBox(height: 12),
-          Expanded(
-            child: Column(
-              key: ValueKey('np-compact-${_mode.name}'),
-              children: [
-                Padding(
-                  padding: EdgeInsets.fromLTRB(hPad, 2, hPad, 10),
-                  child: _buildMiniHeader(context, track, controller),
-                ),
-                Expanded(
-                  child: _mode == _PlayerMode.lyrics
+    final activeCompactMode =
+        _mode == _PlayerMode.artwork ? _lastCompactMode : _mode;
+    final morphArt = RepaintBoundary(child: _HighResArt(url: track.images));
+
+    return Column(
+      children: [
+        Expanded(
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final fullW = math.max(1.0, constraints.maxWidth);
+              final fullH = math.max(1.0, constraints.maxHeight);
+              final availW = math.max(1.0, fullW - hPad * 2);
+              final hasError = controller.error != null;
+              final errorH = hasError ? 52.0 : 0.0;
+              final errorGap = hasError ? 10.0 : 0.0;
+              final textScale = MediaQuery.textScalerOf(
+                context,
+              ).scale(1.0).clamp(1.0, 1.35);
+
+              // Artwork mode target geometry (balanced rhythm including the
+              // 4-button quick-actions row beneath the transport controls).
+              final fixedControlsH =
+                  250.0 + errorH + errorGap + (textScale - 1.0) * 32.0;
+              final maxArtH = math.max(140.0, fullH - fixedControlsH);
+              final heroArtSide = math
+                  .min(availW, maxArtH)
+                  .clamp(math.min(140.0, maxArtH), 420.0)
+                  .toDouble();
+              final heroOfflineH = controller.playingOffline ? 20.0 : 0.0;
+              final heroTitleH = 54.0 + heroOfflineH;
+              const scrubberH = 48.0;
+              const heroTransportH = 80.0;
+              const heroQuickRowH = 44.0;
+              final freeH = math.max(
+                0.0,
+                fullH -
+                    (heroArtSide +
+                        heroTitleH +
+                        errorH +
+                        errorGap +
+                        scrubberH +
+                        heroTransportH +
+                        heroQuickRowH),
+              );
+              final u = freeH / 64.0;
+              final heroArtLeft = (fullW - heroArtSide) / 2.0;
+              final heroArtTop = u * 9.0;
+              final heroTitleTop = heroArtTop + heroArtSide + u * 13.0;
+              final heroScrubberTop =
+                  heroTitleTop + heroTitleH + errorH + errorGap + u * 9.0;
+              final heroTransportTop = heroScrubberTop + scrubberH + u * 12.0;
+              final heroQuickTop = heroTransportTop + heroTransportH + u * 12.0;
+
+              // Compact (Lyrics / Queue) target geometry: match Mini Player
+              // sizing (50x50 art, r=10, 15.5/13 text) with artwork top-right,
+              // title+artist left of it, scrubber & transport shifted lower.
+              const compactArtSide = 50.0;
+              const compactHeaderTop = 14.0;
+              final compactArtLeft = fullW - hPad - compactArtSide;
+              final compactTitleW =
+                  math.max(120.0, compactArtLeft - 12.0 - hPad);
+              const compactTransportH = 66.0;
+              final compactTransportTop = fullH - 12.0 - compactTransportH;
+              final compactScrubberTop =
+                  compactTransportTop - 10.0 - scrubberH;
+              final compactPaneTop = compactHeaderTop + compactArtSide + 12.0;
+              final compactPaneBottom =
+                  (fullH - compactScrubberTop) + errorH + errorGap + 14.0;
+
+              final heroArtRect = Rect.fromLTWH(
+                heroArtLeft,
+                heroArtTop,
+                heroArtSide,
+                heroArtSide,
+              );
+              final compactArtRect = Rect.fromLTWH(
+                compactArtLeft,
+                compactHeaderTop,
+                compactArtSide,
+                compactArtSide,
+              );
+              final heroCenter = heroArtRect.center;
+              final compactCenter = compactArtRect.center;
+              final compactScale = compactArtSide / heroArtSide;
+
+              final middlePane = RepaintBoundary(
+                child: AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 280),
+                  switchInCurve: const Cubic(0.22, 1.0, 0.36, 1.0),
+                  switchOutCurve: Curves.easeInCubic,
+                  transitionBuilder: (child, anim) => FadeTransition(
+                    opacity: anim,
+                    child: SlideTransition(
+                      position: Tween<Offset>(
+                        begin: const Offset(0, 0.03),
+                        end: Offset.zero,
+                      ).animate(anim),
+                      child: child,
+                    ),
+                  ),
+                  child: activeCompactMode == _PlayerMode.lyrics
                       ? Padding(
+                          key: const ValueKey('np-inline-lyrics-wrap'),
                           padding: EdgeInsets.symmetric(
                             horizontal: math.max(12.0, hPad - 10),
                           ),
@@ -498,11 +676,6 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                             palette: _palette,
                             fullscreen: false,
                             showHeader: false,
-                            isFullyExpanded:
-                                widget.sheetController.isExpandedNotifier,
-                            onOverscrollDragUpdate: (dy) =>
-                                _handleOverscrollDelta(dy, travelDistance),
-                            onOverscrollDragEnd: _handleOverscrollEnd,
                             onToggleFullscreen: () =>
                                 setState(() => _lyricsFullscreen = true),
                             onClose: _onDismissOrBack,
@@ -515,103 +688,322 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                           horizontalPadding: hPad,
                           isFullyExpanded:
                               widget.sheetController.isExpandedNotifier,
-                          onOverscrollDragUpdate: (dy) =>
-                              _handleOverscrollDelta(dy, travelDistance),
-                          onOverscrollDragEnd: _handleOverscrollEnd,
                         ),
                 ),
-              ],
-            ),
-          ),
-          Padding(
-            padding: EdgeInsets.fromLTRB(hPad, 4, hPad, 12),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (controller.error != null)
-                  Padding(
-                    key: const ValueKey('np-error-slot'),
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: _buildErrorStrip(controller),
-                  ),
-                _AppleScrubber(
-                  key: const ValueKey('np-scrubber'),
-                  controller: controller,
-                ),
-                const SizedBox(height: 10),
-                KeyedSubtree(
-                  key: const ValueKey('np-transport'),
-                  child: _buildTransportRow(controller, compact: true),
-                ),
-                const SizedBox(height: 12),
-                KeyedSubtree(
-                  key: _bottomIconsKey,
-                  child: _buildBottomIcons(context),
-                ),
-              ],
-            ),
-          ),
-        ],
-      );
-    }
+              );
 
-    // Balanced proportional rhythm for Artwork mode so extra vertical space on
-    // tall 20:9 displays spreads evenly instead of pooling above the cover art.
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final availW = math.max(1.0, constraints.maxWidth - hPad * 2);
-        final availH = math.max(1.0, constraints.maxHeight);
-        final errorReserve = controller.error != null ? 54.0 : 0.0;
-        final textScale = MediaQuery.textScalerOf(
-          context,
-        ).scale(1.0).clamp(1.0, 1.35);
-        final fixedControlsH = 266.0 + errorReserve + (textScale - 1.0) * 32.0;
-        final maxArtH = math.max(140.0, availH - fixedControlsH);
-        final artSide = math
-            .min(availW, maxArtH)
-            .clamp(math.min(140.0, maxArtH), 420.0)
-            .toDouble();
+              final scrubberChild = _AppleScrubber(
+                key: const ValueKey('np-scrubber'),
+                controller: controller,
+              );
+              final quickActionsChild = _buildQuickActionsRow(
+                context,
+                track,
+                controller,
+              );
 
-        return Column(
-          children: [
-            const Spacer(flex: 10),
-            _buildArtworkSlotStage(hPad, artSide, controller),
-            const Spacer(flex: 16),
-            Padding(
-              key: const ValueKey('np-title-slot'),
-              padding: EdgeInsets.symmetric(horizontal: hPad),
-              child: _buildTrackInfoRow(context, track, controller),
-            ),
-            if (controller.error != null)
-              Padding(
-                key: const ValueKey('np-error-slot'),
-                padding: EdgeInsets.fromLTRB(hPad, 10, hPad, 0),
-                child: _buildErrorStrip(controller),
-              ),
-            const Spacer(flex: 10),
-            Padding(
-              key: const ValueKey('np-scrubber'),
-              padding: EdgeInsets.symmetric(horizontal: hPad),
-              child: _AppleScrubber(controller: controller),
-            ),
-            const Spacer(flex: 16),
-            Padding(
-              key: const ValueKey('np-transport'),
-              padding: EdgeInsets.symmetric(horizontal: hPad),
-              child: _buildTransportRow(controller, compact: false),
-            ),
-            const Spacer(flex: 15),
-            Padding(
-              padding: EdgeInsets.symmetric(horizontal: hPad),
-              child: KeyedSubtree(
-                key: _bottomIconsKey,
-                child: _buildBottomIcons(context),
-              ),
-            ),
-            const Spacer(flex: 6),
-          ],
-        );
-      },
+              final pauseScale =
+                  (controller.playing && !controller.loading) ? 1.0 : 0.84;
+
+              return AnimatedBuilder(
+                animation: _modeCtrl,
+                child: middlePane,
+                builder: (context, paneChild) {
+                  final p = _modeCtrl.value.clamp(0.0, 1.0);
+                  // Controls & artwork clear the center before the Lyrics/Queue
+                  // pane enters (and wait until it blurs away before returning
+                  // on close), preventing seekbar/title overlap mid-transition.
+                  final artYT = _stagger(
+                    p,
+                    0.0,
+                    0.66,
+                    Curves.easeInOutCubic,
+                  );
+                  final artXT = _stagger(
+                    p,
+                    0.02,
+                    0.68,
+                    Curves.easeInOutCubic,
+                  );
+                  final artSizeT = _stagger(
+                    p,
+                    0.0,
+                    0.64,
+                    Curves.easeInOutCubic,
+                  );
+                  final arcPhase = _stagger(p, 0.0, 0.68, Curves.easeInOut);
+                  final arc = math.sin(arcPhase * math.pi);
+
+                  final curCenterX =
+                      ui.lerpDouble(heroCenter.dx, compactCenter.dx, artXT)!;
+                  final curCenterY =
+                      ui.lerpDouble(heroCenter.dy, compactCenter.dy, artYT)!;
+                  final artDx = curCenterX - heroCenter.dx;
+                  final artDy = curCenterY - heroCenter.dy;
+                  final baseScale =
+                      ui.lerpDouble(1.0, compactScale, artSizeT)!;
+                  final pauseFactor =
+                      ui.lerpDouble(pauseScale, 1.0, artSizeT)!;
+                  final artScale =
+                      (baseScale * pauseFactor).clamp(0.05, 2.0);
+                  // Compensate corner radius for GPU scale so visual radius
+                  // interpolates cleanly from 20dp to 10dp with zero relayout.
+                  final visualRadius =
+                      ui.lerpDouble(20.0, 10.0, artSizeT)! + 4.0 * arc;
+                  final rawRadius = visualRadius / artScale;
+                  final artShadowAlpha =
+                      0.40 * ui.lerpDouble(1.0, 0.52, artSizeT)! + 0.08 * arc;
+                  final tiltAngle = 0.045 * arc;
+
+                  final headerT = _stagger(
+                    p,
+                    0.02,
+                    0.66,
+                    Curves.easeInOutCubic,
+                  );
+                  final titleTop =
+                      ui.lerpDouble(heroTitleTop, compactHeaderTop, headerT)!;
+                  final titleW = ui.lerpDouble(availW, compactTitleW, headerT)!;
+                  final titleH =
+                      ui.lerpDouble(heroTitleH, compactArtSide, headerT)!;
+
+                  final scrubberT = _stagger(
+                    p,
+                    0.02,
+                    0.64,
+                    Curves.easeInOutCubic,
+                  );
+                  final transportT = _stagger(
+                    p,
+                    0.04,
+                    0.68,
+                    Curves.easeInOutCubic,
+                  );
+                  final scrubberTop =
+                      ui.lerpDouble(heroScrubberTop, compactScrubberTop, scrubberT)!;
+                  final transportTop =
+                      ui.lerpDouble(heroTransportTop, compactTransportTop, transportT)!;
+
+                  final paneT = _stagger(
+                    p,
+                    0.48,
+                    0.98,
+                    Curves.easeInOutCubic,
+                  );
+                  final paneSlideY = ui.lerpDouble(14.0, 0.0, paneT)!;
+                  final rawBlur = 6.0 * (1.0 - paneT);
+                  final paneBlurSigma =
+                      rawBlur <= 0.12 ? 0.0 : (rawBlur * 4.0).roundToDouble() / 4.0;
+                  final quickT = 1.0 - _stagger(p, 0.0, 0.26, Curves.easeInCubic);
+                  final quickScale = ui.lerpDouble(0.92, 1.0, quickT)!;
+
+                  // Keep ImageFiltered permanently mounted at the exact same
+                  // tree slot and toggle `enabled` so crossing the blur cutoff
+                  // never unmounts/remounts LiveLyricsView or Queue mid-flight.
+                  final paneVisible = paneT > 0.005;
+                  final styledPane = TickerMode(
+                    enabled: paneVisible || _mode != _PlayerMode.artwork,
+                    child: Visibility(
+                      visible: paneVisible,
+                      maintainSize: true,
+                      maintainAnimation: true,
+                      maintainState: true,
+                      child: ClipRect(
+                        child: Transform.translate(
+                          offset: Offset(0, paneSlideY),
+                          child: Opacity(
+                            opacity: paneT,
+                            child: ImageFiltered(
+                              enabled: paneBlurSigma > 0.0,
+                              imageFilter: paneBlurSigma > 0.0
+                                  ? ui.ImageFilter.blur(
+                                      sigmaX: paneBlurSigma,
+                                      sigmaY: paneBlurSigma,
+                                      tileMode: ui.TileMode.decal,
+                                    )
+                                  : _kNoOpBlur,
+                              child: paneChild,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+
+                  final artCard = Transform(
+                    alignment: Alignment.center,
+                    transform: Matrix4.identity()
+                      ..translateByDouble(artDx, artDy, 0.0, 1.0)
+                      ..rotateZ(tiltAngle)
+                      ..scaleByDouble(artScale, artScale, 1.0, 1.0),
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(rawRadius),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(alpha: artShadowAlpha),
+                            blurRadius: 30.0,
+                            offset: const Offset(0, 14.0),
+                          ),
+                        ],
+                      ),
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(rawRadius),
+                        clipBehavior: Clip.antiAlias,
+                        child: morphArt,
+                      ),
+                    ),
+                  );
+
+                  return Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      // Fixed hero artwork slot measured by ArtworkRectTracker;
+                      // stays anchored at heroArtRect so collapse morphs cleanly.
+                      Positioned.fromRect(
+                        rect: heroArtRect,
+                        child: IgnorePointer(
+                          ignoring: p > 0.05,
+                          child: _buildArtworkSlotStage(
+                            0.0,
+                            heroArtSide,
+                            controller,
+                          ),
+                        ),
+                      ),
+
+                      // Middle Lyrics / Queue pane stays pre-mounted & idle in
+                      // Artwork mode so opening fades in smoothly with zero stall
+                      // or mid-animation scroll jump.
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        top: compactPaneTop,
+                        bottom: math.max(0.0, compactPaneBottom),
+                        child: IgnorePointer(
+                          ignoring: p < 0.72,
+                          child: styledPane,
+                        ),
+                      ),
+
+                      // Title + Artist + Heart glides up trailing the artwork.
+                      Positioned(
+                        key: const ValueKey('np-title-slot'),
+                        left: hPad,
+                        top: titleTop,
+                        width: titleW,
+                        height: titleH,
+                        child: _buildMorphHeaderRow(
+                          context,
+                          track,
+                          controller,
+                          headerT,
+                        ),
+                      ),
+
+                      // Error strip rides smoothly directly above the scrubber.
+                      if (hasError)
+                        Positioned(
+                          key: const ValueKey('np-error-slot'),
+                          left: hPad,
+                          right: hPad,
+                          top: math.max(0.0, scrubberTop - errorH - 8.0),
+                          child: _buildErrorStrip(controller),
+                        ),
+
+                      // Scrubber shifts smoothly downward in Lyrics / Queue mode.
+                      Positioned(
+                        left: hPad,
+                        right: hPad,
+                        top: scrubberTop,
+                        child: scrubberChild,
+                      ),
+
+                      // Transport controls trail the scrubber down gently.
+                      Positioned(
+                        key: const ValueKey('np-transport'),
+                        left: hPad,
+                        right: hPad,
+                        top: transportTop,
+                        child: _buildTransportRow(
+                          controller,
+                          compact: false,
+                          compactT: transportT,
+                        ),
+                      ),
+
+                      // 4 quick-action buttons tuck away first with subtle
+                      // downward drift + scale so controls glide into place.
+                      if (quickT > 0.005)
+                        Positioned(
+                          key: const ValueKey('np-quick-actions'),
+                          left: hPad,
+                          right: hPad,
+                          top: heroQuickTop,
+                          height: heroQuickRowH,
+                          child: IgnorePointer(
+                            ignoring: p > 0.20,
+                            child: quickT >= 0.999
+                                ? quickActionsChild
+                                : Opacity(
+                                    opacity: quickT,
+                                    child: Transform.translate(
+                                      offset: Offset(0, 14.0 * (1.0 - quickT)),
+                                      child: Transform.scale(
+                                        scale: quickScale,
+                                        child: quickActionsChild,
+                                      ),
+                                    ),
+                                  ),
+                          ),
+                        ),
+
+                      // Local morphing artwork stays anchored at heroArtRect and
+                      // moves purely via GPU Transform so _HighResArt never
+                      // relayouts or flickers across handoff/open/close. Always
+                      // ignore pointers on the hero box so taps inside Lyrics /
+                      // Queue never close back to Artwork mode.
+                      Positioned.fromRect(
+                        rect: heroArtRect,
+                        child: IgnorePointer(
+                          child: Visibility(
+                            visible: p > 0.001,
+                            maintainSize: true,
+                            maintainAnimation: true,
+                            maintainState: true,
+                            child: artCard,
+                          ),
+                        ),
+                      ),
+
+                      // Dedicated tap target positioned at the settled 50×50
+                      // top-right compact artwork rect (never over Lyrics/Queue).
+                      if (p > 0.72)
+                        Positioned.fromRect(
+                          key: const ValueKey('np-compact-art-hit'),
+                          rect: compactArtRect,
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () => _setMode(_PlayerMode.artwork),
+                          ),
+                        ),
+                    ],
+                  );
+                },
+              );
+            },
+          ),
+        ),
+        // Single pinned footer shared across Artwork, Lyrics, and Queue modes
+        // so the 3 bottom mode buttons never shift vertically or horizontally.
+        Padding(
+          padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 12),
+          child: KeyedSubtree(
+            key: _bottomIconsKey,
+            child: _buildBottomIcons(context),
+          ),
+        ),
+      ],
     );
   }
 
@@ -635,10 +1027,10 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
               final dx = dxNotifier.value;
               if (dx < -60 || v < -420) {
                 HapticFeedback.lightImpact();
-                controller.next();
+                _skipNext(controller);
               } else if (dx > 60 || v > 420) {
                 HapticFeedback.lightImpact();
-                controller.previous();
+                _skipPrevious(controller);
               }
               dxNotifier.value = 0.0;
             },
@@ -675,10 +1067,6 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
               palette: _palette,
               fullscreen: true,
               showHeader: false,
-              isFullyExpanded: widget.sheetController.isExpandedNotifier,
-              onOverscrollDragUpdate: (dy) =>
-                  _handleOverscrollDelta(dy, travelDistance),
-              onOverscrollDragEnd: _handleOverscrollEnd,
               onToggleFullscreen: () =>
                   setState(() => _lyricsFullscreen = false),
               onClose: _onDismissOrBack,
@@ -755,9 +1143,6 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                           horizontalPadding: 8,
                           isFullyExpanded:
                               widget.sheetController.isExpandedNotifier,
-                          onOverscrollDragUpdate: (dy) =>
-                              _handleOverscrollDelta(dy, travelDistance),
-                          onOverscrollDragEnd: _handleOverscrollEnd,
                         )
                       : LiveLyricsView(
                           track: track,
@@ -765,9 +1150,6 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                           fullscreen: false,
                           isFullyExpanded:
                               widget.sheetController.isExpandedNotifier,
-                          onOverscrollDragUpdate: (dy) =>
-                              _handleOverscrollDelta(dy, travelDistance),
-                          onOverscrollDragEnd: _handleOverscrollEnd,
                           onToggleFullscreen: () =>
                               setState(() => _lyricsFullscreen = true),
                         ),
@@ -798,14 +1180,6 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
       onLongPress: () => _showMoreSheet(context, track, controller),
       child: Row(
         children: [
-          CoverArt(
-            url: track.images,
-            size: 48,
-            radius: 8,
-            elevated: true,
-            fallback: Icons.music_note_rounded,
-          ),
-          const SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment:
@@ -818,31 +1192,205 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                       titleRtl ? TextDirection.rtl : TextDirection.ltr,
                   style: _amStyle(
                     text: track.name,
-                    size: 16,
+                    size: 15.5,
                     weight: FontWeight.w700,
                     color: _kWhite,
-                    letterSpacing: -0.2,
+                    height: 1.15,
                   ),
                 ),
-                const SizedBox(height: 1),
+                const SizedBox(height: 1.5),
                 _MarqueeText(
                   text: artist,
                   textDirection:
                       artistRtl ? TextDirection.rtl : TextDirection.ltr,
                   style: _amStyle(
                     text: artist,
-                    size: 14,
+                    size: 13,
                     weight: FontWeight.w400,
                     color: _kWhite.withValues(alpha: 0.65),
+                    height: 1.15,
                   ),
                 ),
               ],
             ),
           ),
-          const SizedBox(width: 8),
-          _buildFavoriteCircle(track),
+          const SizedBox(width: 12),
+          CoverArt(
+            url: track.images,
+            size: 50,
+            radius: 10,
+            elevated: true,
+            fallback: Icons.music_note_rounded,
+          ),
         ],
       ),
+    );
+  }
+
+  Widget _buildMorphHeaderRow(
+    BuildContext context,
+    Track track,
+    PlayerController controller,
+    double m,
+  ) {
+    final artist = track.artists.isEmpty ? 'Unknown artist' : track.artists;
+    final titleRtl = _isRtl(track.name);
+    final artistRtl = _isRtl(artist);
+    final titleSize = ui.lerpDouble(21.0, 15.5, m)!;
+    final artistSize = ui.lerpDouble(18.0, 13.0, m)!;
+    final titleGap = ui.lerpDouble(2.0, 1.5, m)!;
+    final textHeight = ui.lerpDouble(1.2, 1.15, m)!;
+    final titleTracking = ui.lerpDouble(-0.35, 0.0, m)!;
+    final artistTracking = ui.lerpDouble(-0.2, 0.0, m)!;
+    final showOffline = controller.playingOffline && m < 0.35;
+    final morphingHeader = m > 0.001 && m < 0.999;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: m > 0.5 ? () => _setMode(_PlayerMode.artwork) : null,
+      onLongPress: () => _showMoreSheet(context, track, controller),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment:
+                  titleRtl ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+              mainAxisAlignment: MainAxisAlignment.center,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _MarqueeText(
+                  text: track.name,
+                  freeze: morphingHeader,
+                  textDirection:
+                      titleRtl ? TextDirection.rtl : TextDirection.ltr,
+                  style: _amStyle(
+                    text: track.name,
+                    size: titleSize,
+                    weight: FontWeight.w700,
+                    color: _kWhite,
+                    letterSpacing: titleTracking,
+                    height: textHeight,
+                  ),
+                ),
+                SizedBox(height: titleGap),
+                _MarqueeText(
+                  text: artist,
+                  freeze: morphingHeader,
+                  textDirection:
+                      artistRtl ? TextDirection.rtl : TextDirection.ltr,
+                  style: _amStyle(
+                    text: artist,
+                    size: artistSize,
+                    weight: FontWeight.w400,
+                    color: _kWhite.withValues(alpha: 0.65),
+                    letterSpacing: artistTracking,
+                    height: textHeight,
+                  ),
+                ),
+                if (showOffline) ...[
+                  const SizedBox(height: 4),
+                  Opacity(
+                    opacity: (1.0 - (m / 0.35)).clamp(0.0, 1.0),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.download_done_rounded,
+                          size: 13,
+                          color: _kWhite.withValues(alpha: 0.72),
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          'Playing offline',
+                          style: _amStyle(
+                            text: 'Playing offline',
+                            size: 12,
+                            weight: FontWeight.w500,
+                            color: _kWhite.withValues(alpha: 0.72),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildQuickActionsRow(
+    BuildContext context,
+    Track track,
+    PlayerController controller,
+  ) {
+    final shuffle = controller.shuffle;
+    final loopMode = controller.loopMode;
+    final modeIcon = shuffle
+        ? Icons.shuffle_rounded
+        : (loopMode == LoopMode.one
+            ? Icons.repeat_one_rounded
+            : Icons.repeat_rounded);
+    final modeActive = shuffle || loopMode != LoopMode.off;
+    final modeTooltip = shuffle
+        ? 'Shuffle play'
+        : switch (loopMode) {
+            LoopMode.off => 'Repeat off',
+            LoopMode.all => 'Repeat all',
+            LoopMode.one => 'Repeat one',
+          };
+    final timerActive = controller.hasSleepTimer;
+
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+      children: [
+        _BottomModeIcon(
+          tooltip: modeTooltip,
+          icon: modeIcon,
+          active: modeActive,
+          onPressed: () {
+            HapticFeedback.selectionClick();
+            controller.cycleNotificationPlaybackMode();
+          },
+        ),
+        ListenableBuilder(
+          listenable: LibraryStore.instance,
+          builder: (context, _) {
+            final liked = LibraryStore.instance.isLiked(track.id);
+            return _BottomModeIcon(
+              tooltip: liked ? 'Undo Favorite' : 'Favorite',
+              icon: liked
+                  ? Icons.favorite_rounded
+                  : Icons.favorite_border_rounded,
+              active: liked,
+              onPressed: () {
+                HapticFeedback.lightImpact();
+                LibraryStore.instance.toggleLike(track);
+              },
+            );
+          },
+        ),
+        _BottomModeIcon(
+          tooltip: timerActive ? 'Sleep timer (active)' : 'Sleep timer',
+          icon: timerActive ? Icons.bedtime_rounded : Icons.bedtime_outlined,
+          active: timerActive,
+          onPressed: () {
+            HapticFeedback.selectionClick();
+            _showSleepSheet(context);
+          },
+        ),
+        _BottomModeIcon(
+          tooltip: 'Song info',
+          icon: Icons.info_outline_rounded,
+          active: false,
+          onPressed: () {
+            HapticFeedback.selectionClick();
+            showSongDetailsSheet(context, track);
+          },
+        ),
+      ],
     );
   }
 
@@ -945,10 +1493,12 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   Widget _buildTransportRow(
     PlayerController controller, {
     required bool compact,
+    double? compactT,
   }) {
-    final sideSize = compact ? 38.0 : 50.0;
-    final playSize = compact ? 50.0 : 64.0;
-    final boxH = compact ? 58.0 : 72.0;
+    final t = compactT ?? (compact ? 1.0 : 0.0);
+    final sideSize = ui.lerpDouble(50.0, 38.0, t)!;
+    final playSize = ui.lerpDouble(64.0, 50.0, t)!;
+    final boxH = ui.lerpDouble(72.0, 58.0, t)!;
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceEvenly,
       children: [
@@ -957,7 +1507,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
           icon: Icons.fast_rewind_rounded,
           iconSize: sideSize,
           hitSize: boxH,
-          onPressed: controller.previous,
+          onPressed: () => _skipPrevious(controller),
         ),
         _BarePlayPauseButton(
           playing: controller.playing,
@@ -971,7 +1521,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
           icon: Icons.fast_forward_rounded,
           iconSize: sideSize,
           hitSize: boxH,
-          onPressed: controller.next,
+          onPressed: () => _skipNext(controller),
         ),
       ],
     );
@@ -1048,14 +1598,13 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     PlayerController controller,
   ) {
     final artist = track.artists.isEmpty ? 'Unknown artist' : track.artists;
-    showModalBottomSheet<void>(
+    showFrostedPopup<void>(
       context: context,
       backgroundColor: _kSheetBg,
       isScrollControlled: true,
-      builder: (sheetCtx) => SafeArea(
-        top: false,
+      builder: (sheetCtx) => SingleChildScrollView(
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -1174,7 +1723,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   }
 
   void _showAudioOutputSheet(BuildContext context) {
-    showModalBottomSheet<void>(
+    showFrostedPopup<void>(
       context: context,
       backgroundColor: _kSheetBg,
       builder: (sheetCtx) => SafeArea(
@@ -1232,7 +1781,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   void _showSpeedSheet(BuildContext context) {
     final controller = widget.playerController;
     const speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
-    showModalBottomSheet<void>(
+    showFrostedPopup<void>(
       context: context,
       backgroundColor: _kSheetBg,
       builder: (sheetCtx) => SafeArea(
@@ -1293,7 +1842,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
       (label: '45 min', minutes: 45),
       (label: '60 min', minutes: 60),
     ];
-    showModalBottomSheet<void>(
+    showFrostedPopup<void>(
       context: context,
       backgroundColor: _kSheetBg,
       builder: (sheetCtx) => SafeArea(
@@ -1375,8 +1924,6 @@ class _InlinePlayingNext extends StatefulWidget {
   final ArtworkPalette palette;
   final double horizontalPadding;
   final ValueListenable<bool>? isFullyExpanded;
-  final ValueChanged<double>? onOverscrollDragUpdate;
-  final ValueChanged<double>? onOverscrollDragEnd;
 
   const _InlinePlayingNext({
     super.key,
@@ -1384,8 +1931,6 @@ class _InlinePlayingNext extends StatefulWidget {
     required this.palette,
     required this.horizontalPadding,
     this.isFullyExpanded,
-    this.onOverscrollDragUpdate,
-    this.onOverscrollDragEnd,
   });
 
   @override
@@ -1393,40 +1938,206 @@ class _InlinePlayingNext extends StatefulWidget {
 }
 
 class _InlinePlayingNextState extends State<_InlinePlayingNext> {
-  final ScrollController _scroll = ScrollController();
-  final VelocityTracker _tracker =
-      VelocityTracker.withKind(PointerDeviceKind.touch);
-  bool _handingOffPullDown = false;
+  static const double _kHistoryHeaderH = 34.0;
+  static const double _kQueueRowH = 64.0;
+
+  late final ScrollController _scroll;
+  int _lastActiveIndex = -1;
+  String? _lastTrackId;
+
+  double _offsetFor(int activeIndex) =>
+      activeIndex > 0 ? _kHistoryHeaderH + activeIndex * _kQueueRowH : 0.0;
+
+  @override
+  void initState() {
+    super.initState();
+    _lastActiveIndex = widget.controller.currentIndex;
+    _lastTrackId = widget.controller.current?.id;
+    _scroll = ScrollController(initialScrollOffset: _offsetFor(_lastActiveIndex));
+    widget.controller.addListener(_onControllerChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant _InlinePlayingNext oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onControllerChanged);
+      widget.controller.addListener(_onControllerChanged);
+      _lastActiveIndex = widget.controller.currentIndex;
+      _lastTrackId = widget.controller.current?.id;
+    }
+  }
+
+  void _onControllerChanged() {
+    final nextIdx = widget.controller.currentIndex;
+    final nextId = widget.controller.current?.id;
+    if (nextId == _lastTrackId && nextIdx == _lastActiveIndex) return;
+    final trackChanged = nextId != _lastTrackId;
+    _lastActiveIndex = nextIdx;
+    _lastTrackId = nextId;
+    if (!trackChanged || !_scroll.hasClients) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients) return;
+      final target =
+          _offsetFor(nextIdx).clamp(0.0, _scroll.position.maxScrollExtent);
+      if ((_scroll.offset - target).abs() > 4.0) {
+        _scroll.animateTo(
+          target,
+          duration: const Duration(milliseconds: 280),
+          curve: Curves.easeOutCubic,
+        );
+      }
+    });
+  }
 
   @override
   void dispose() {
+    widget.controller.removeListener(_onControllerChanged);
     _scroll.dispose();
     super.dispose();
   }
 
-  void _onPointerDown(PointerDownEvent e) {
-    _handingOffPullDown = false;
-    _tracker.addPosition(e.timeStamp, e.position);
-  }
-
-  void _onPointerMove(PointerMoveEvent e) {
-    final onUpdate = widget.onOverscrollDragUpdate;
-    if (onUpdate == null) return;
-    final expanded = widget.isFullyExpanded?.value ?? true;
-    final atTop = _scroll.hasClients && _scroll.offset <= 0.5;
-    if ((!_handingOffPullDown && expanded && atTop && e.delta.dy > 0) ||
-        (_handingOffPullDown && e.delta.dy != 0)) {
-      _handingOffPullDown = true;
-      if (_scroll.hasClients && _scroll.offset < 0.0) _scroll.jumpTo(0.0);
-      _tracker.addPosition(e.timeStamp, e.position);
-      onUpdate(e.delta.dy);
+  Widget _buildQueueRow({
+    required BuildContext context,
+    required ScaffoldMessengerState messenger,
+    required PlayerController controller,
+    required List<Track> queue,
+    required int queueIndex,
+    required bool active,
+    required bool played,
+    required bool showAutoplayHeader,
+    Widget? dragHandle,
+  }) {
+    final track = queue[queueIndex];
+    var occ = 0;
+    for (var i = 0; i < queueIndex; i++) {
+      if (queue[i].id == track.id) occ++;
     }
-  }
+    final stableId = '${track.id}#$occ';
+    final artist = track.artists.isEmpty ? 'Unknown artist' : track.artists;
 
-  void _onPointerEnd(PointerEvent e) {
-    if (!_handingOffPullDown) return;
-    _handingOffPullDown = false;
-    widget.onOverscrollDragEnd?.call(_tracker.getVelocity().pixelsPerSecond.dy);
+    final rowContent = Dismissible(
+      key: ValueKey('np-d-$stableId'),
+      direction: active ? DismissDirection.none : DismissDirection.endToStart,
+      background: Container(
+        alignment: Alignment.centerRight,
+        padding: const EdgeInsets.only(right: 18),
+        decoration: BoxDecoration(
+          color: Colors.redAccent.withValues(alpha: 0.35),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: const Icon(
+          Icons.delete_outline_rounded,
+          color: _kWhite,
+        ),
+      ),
+      onDismissed: (_) {
+        final removedIndex = queueIndex;
+        final removed = controller.removeAt(removedIndex);
+        if (removed == null) return;
+        messenger
+          ..clearSnackBars()
+          ..showSnackBar(
+            SnackBar(
+              content: Text('Removed "${removed.name}"'),
+              action: SnackBarAction(
+                label: 'Undo',
+                onPressed: () => controller.insertTrack(removedIndex, removed),
+              ),
+            ),
+          );
+      },
+      // Paint active row highlight on a local clipped Material so it can never
+      // leak onto the ancestor Scaffold behind the scrubber.
+      child: Opacity(
+        opacity: played ? 0.68 : 1.0,
+        child: Material(
+          color: active ? _kWhite.withValues(alpha: 0.12) : Colors.transparent,
+          borderRadius: BorderRadius.circular(10),
+          clipBehavior: Clip.antiAlias,
+          child: ListTile(
+            dense: true,
+            contentPadding: EdgeInsets.only(
+              left: 10,
+              right: dragHandle != null ? 2 : 12,
+            ),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(10),
+            ),
+            leading: CoverArt(url: track.images, size: 46, radius: 7),
+            title: Directionality(
+              textDirection:
+                  _isRtl(track.name) ? TextDirection.rtl : TextDirection.ltr,
+              child: Text(
+                track.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: _amStyle(
+                  text: track.name,
+                  size: 15,
+                  weight: active ? FontWeight.w700 : FontWeight.w500,
+                  color: _kWhite,
+                ),
+              ),
+            ),
+            subtitle: Text(
+              artist,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: _amStyle(
+                text: artist,
+                size: 13,
+                weight: FontWeight.w400,
+                color: _kWhite.withValues(alpha: 0.58),
+              ),
+            ),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (active)
+                  Padding(
+                    padding: EdgeInsets.only(
+                      right: dragHandle != null ? 6 : 2,
+                    ),
+                    child: PlayingBars(
+                      playing: controller.playing,
+                      size: 14,
+                      color: _kWhite,
+                    ),
+                  ),
+                if (dragHandle != null) dragHandle,
+              ],
+            ),
+            onTap: active ? null : () => controller.jumpToQueueIndex(queueIndex),
+          ),
+        ),
+      ),
+    );
+
+    if (showAutoplayHeader) {
+      return Column(
+        key: ValueKey('np-q-$stableId'),
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+            child: Text(
+              'AutoPlay • Similar Music',
+              style: TextStyle(
+                color: _kWhite.withValues(alpha: 0.62),
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+          rowContent,
+        ],
+      );
+    }
+    return KeyedSubtree(
+      key: ValueKey('np-q-$stableId'),
+      child: rowContent,
+    );
   }
 
   @override
@@ -1437,141 +2148,159 @@ class _InlinePlayingNextState extends State<_InlinePlayingNext> {
     final activeIndex = controller.currentIndex;
     final radioStart = controller.radioStartIndex;
     final hPad = widget.horizontalPadding;
+    final listHPad = math.max(8.0, hPad - 12);
+    final hasValidActive = activeIndex >= 0 && activeIndex < queue.length;
+    final historyCount = hasValidActive ? activeIndex : 0;
+    final upNextStart = hasValidActive ? activeIndex + 1 : 0;
+    final upNextCount = math.max(0, queue.length - upNextStart);
 
     Widget buildList(bool canScroll) {
-      return ReorderableListView.builder(
-        scrollController: _scroll,
-        physics: canScroll
-            ? const BouncingScrollPhysics(
-                parent: AlwaysScrollableScrollPhysics(),
-              )
-            : const NeverScrollableScrollPhysics(),
-        padding: EdgeInsets.fromLTRB(
-          math.max(8.0, hPad - 12),
-          0,
-          math.max(8.0, hPad - 12),
-          12,
-        ),
-        itemCount: queue.length,
-        onReorderItem: (oldIndex, newIndex) {
-          final adjusted = newIndex > oldIndex ? newIndex + 1 : newIndex;
-          controller.moveQueueItem(oldIndex, adjusted);
-        },
-        buildDefaultDragHandles: false,
-        proxyDecorator: (child, index, anim) => Material(
-          color: _kSheetBg.withValues(alpha: 0.85),
-          borderRadius: BorderRadius.circular(12),
-          child: child,
-        ),
-        itemBuilder: (context, index) {
-          final track = queue[index];
-          var occ = 0;
-          for (var i = 0; i < index; i++) {
-            if (queue[i].id == track.id) occ++;
-          }
-          final stableId = '${track.id}#$occ';
-          final active = index == activeIndex;
-          final showAutoplayHeader = radioStart >= 0 && index == radioStart;
-          final artist =
-              track.artists.isEmpty ? 'Unknown artist' : track.artists;
-
-          return Column(
-            key: ValueKey('np-q-$stableId'),
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              if (showAutoplayHeader)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+      return ShaderMask(
+        shaderCallback: (bounds) => const LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            Colors.transparent,
+            Colors.white,
+            Colors.white,
+            Colors.transparent,
+          ],
+          stops: [0.0, 0.09, 0.87, 1.0],
+        ).createShader(bounds),
+        blendMode: BlendMode.dstIn,
+        child: ClipRect(
+          child: CustomScrollView(
+            controller: _scroll,
+            clipBehavior: Clip.hardEdge,
+            physics: canScroll
+                ? const BouncingScrollPhysics(
+                    parent: AlwaysScrollableScrollPhysics(),
+                  )
+                : const NeverScrollableScrollPhysics(),
+            slivers: [
+              const SliverToBoxAdapter(child: SizedBox(height: 16)),
+              if (historyCount > 0) ...[
+              SliverPadding(
+                padding: EdgeInsets.symmetric(horizontal: listHPad),
+                sliver: SliverToBoxAdapter(
+                  child: SizedBox(
+                    height: _kHistoryHeaderH,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.history_rounded,
+                            size: 16,
+                            color: _kWhite.withValues(alpha: 0.54),
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            'History',
+                            style: TextStyle(
+                              color: _kWhite.withValues(alpha: 0.62),
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 0.2,
+                            ),
+                          ),
+                          const Spacer(),
+                          Text(
+                            '$historyCount played',
+                            style: TextStyle(
+                              color: _kWhite.withValues(alpha: 0.42),
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              SliverPadding(
+                padding: EdgeInsets.symmetric(horizontal: listHPad),
+                sliver: SliverFixedExtentList(
+                  itemExtent: _kQueueRowH,
+                  delegate: SliverChildBuilderDelegate(
+                    (context, index) => _buildQueueRow(
+                      context: context,
+                      messenger: messenger,
+                      controller: controller,
+                      queue: queue,
+                      queueIndex: index,
+                      active: false,
+                      played: true,
+                      showAutoplayHeader: false,
+                    ),
+                    childCount: historyCount,
+                  ),
+                ),
+              ),
+            ],
+            if (hasValidActive)
+              SliverPadding(
+                padding: EdgeInsets.symmetric(horizontal: listHPad),
+                sliver: SliverToBoxAdapter(
+                  child: _buildQueueRow(
+                    context: context,
+                    messenger: messenger,
+                    controller: controller,
+                    queue: queue,
+                    queueIndex: activeIndex,
+                    active: true,
+                    played: false,
+                    showAutoplayHeader: false,
+                  ),
+                ),
+              ),
+            if (hasValidActive && upNextCount > 0)
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(listHPad + 10, 12, listHPad + 10, 4),
+                sliver: SliverToBoxAdapter(
                   child: Text(
-                    'AutoPlay • Similar Music',
+                    'Up Next • $upNextCount',
                     style: TextStyle(
-                      color: _kWhite.withValues(alpha: 0.62),
+                      color: _kWhite.withValues(alpha: 0.56),
                       fontSize: 12.5,
                       fontWeight: FontWeight.w700,
+                      letterSpacing: 0.2,
                     ),
                   ),
                 ),
-              Dismissible(
-                key: ValueKey('np-d-$stableId'),
-                direction: DismissDirection.endToStart,
-                background: Container(
-                  alignment: Alignment.centerRight,
-                  padding: const EdgeInsets.only(right: 18),
-                  decoration: BoxDecoration(
-                    color: Colors.redAccent.withValues(alpha: 0.35),
-                    borderRadius: BorderRadius.circular(10),
+              ),
+            if (upNextCount > 0)
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(listHPad, 0, listHPad, 28),
+                sliver: SliverReorderableList(
+                  itemCount: upNextCount,
+                  onReorderItem: (oldLocal, newLocal) {
+                    final oldQ = upNextStart + oldLocal;
+                    final adjustedLocal =
+                        newLocal > oldLocal ? newLocal + 1 : newLocal;
+                    final newQ = upNextStart + adjustedLocal;
+                    controller.moveQueueItem(oldQ, newQ);
+                  },
+                  proxyDecorator: (child, index, anim) => Material(
+                    color: _kSheetBg.withValues(alpha: 0.85),
+                    borderRadius: BorderRadius.circular(12),
+                    clipBehavior: Clip.antiAlias,
+                    child: child,
                   ),
-                  child: const Icon(
-                    Icons.delete_outline_rounded,
-                    color: _kWhite,
-                  ),
-                ),
-                onDismissed: (_) {
-                  final removedIndex = index;
-                  final removed = controller.removeAt(removedIndex);
-                  if (removed == null) return;
-                  messenger
-                    ..clearSnackBars()
-                    ..showSnackBar(
-                      SnackBar(
-                        content: Text('Removed "${removed.name}"'),
-                        action: SnackBarAction(
-                          label: 'Undo',
-                          onPressed: () =>
-                              controller.insertTrack(removedIndex, removed),
-                        ),
-                      ),
-                    );
-                },
-                child: ListTile(
-                  dense: true,
-                  contentPadding: const EdgeInsets.only(left: 10, right: 2),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  tileColor: active ? _kWhite.withValues(alpha: 0.12) : null,
-                  leading: CoverArt(url: track.images, size: 46, radius: 7),
-                  title: Directionality(
-                    textDirection: _isRtl(track.name)
-                        ? TextDirection.rtl
-                        : TextDirection.ltr,
-                    child: Text(
-                      track.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: _amStyle(
-                        text: track.name,
-                        size: 15,
-                        weight: active ? FontWeight.w700 : FontWeight.w500,
-                        color: _kWhite,
-                      ),
-                    ),
-                  ),
-                  subtitle: Text(
-                    artist,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: _amStyle(
-                      text: artist,
-                      size: 13,
-                      weight: FontWeight.w400,
-                      color: _kWhite.withValues(alpha: 0.58),
-                    ),
-                  ),
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (active)
-                        Padding(
-                          padding: const EdgeInsets.only(right: 6),
-                          child: PlayingBars(
-                            playing: controller.playing,
-                            size: 14,
-                            color: _kWhite,
-                          ),
-                        ),
-                      ReorderableDragStartListener(
-                        index: index,
+                  itemBuilder: (context, localIndex) {
+                    final qIdx = upNextStart + localIndex;
+                    return _buildQueueRow(
+                      context: context,
+                      messenger: messenger,
+                      controller: controller,
+                      queue: queue,
+                      queueIndex: qIdx,
+                      active: false,
+                      played: false,
+                      showAutoplayHeader: radioStart >= 0 && qIdx == radioStart,
+                      dragHandle: ReorderableDragStartListener(
+                        index: localIndex,
                         child: Padding(
                           padding: const EdgeInsets.all(10),
                           child: Icon(
@@ -1581,20 +2310,41 @@ class _InlinePlayingNextState extends State<_InlinePlayingNext> {
                           ),
                         ),
                       ),
-                    ],
+                    );
+                  },
+                ),
+              )
+            else if (hasValidActive)
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(listHPad + 12, 18, listHPad + 12, 24),
+                sliver: SliverToBoxAdapter(
+                  child: Text(
+                    'No upcoming tracks in queue',
+                    style: TextStyle(
+                      color: _kWhite.withValues(alpha: 0.42),
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                    ),
                   ),
-                  onTap: () => controller.jumpToQueueIndex(index),
                 ),
               ),
-            ],
-          );
-        },
+          ],
+          ),
+        ),
       );
     }
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
+    // Absorb vertical drags anywhere inside the queue pane (header, empty
+    // state, or list edges) so only the queue reacts and Now Playing never
+    // collapses from inside the queue area.
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onVerticalDragStart: (_) {},
+      onVerticalDragUpdate: (_) {},
+      onVerticalDragEnd: (_) {},
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
         Padding(
           padding: EdgeInsets.fromLTRB(hPad, 4, hPad, 8),
           child: Row(
@@ -1708,20 +2458,15 @@ class _InlinePlayingNextState extends State<_InlinePlayingNext> {
                   icon: Icons.queue_music_rounded,
                   title: 'Queue is empty',
                 )
-              : Listener(
-                  onPointerDown: _onPointerDown,
-                  onPointerMove: _onPointerMove,
-                  onPointerUp: _onPointerEnd,
-                  onPointerCancel: _onPointerEnd,
-                  child: widget.isFullyExpanded == null
-                      ? buildList(true)
-                      : ValueListenableBuilder<bool>(
-                          valueListenable: widget.isFullyExpanded!,
-                          builder: (_, expanded, __) => buildList(expanded),
-                        ),
-                ),
+              : widget.isFullyExpanded == null
+                  ? buildList(true)
+                  : ValueListenableBuilder<bool>(
+                      valueListenable: widget.isFullyExpanded!,
+                      builder: (_, expanded, __) => buildList(expanded),
+                    ),
         ),
       ],
+      ),
     );
   }
 }
@@ -1761,264 +2506,6 @@ class _QueueModeSquare extends StatelessWidget {
       ),
     );
   }
-}
-
-/* ========================================================================== */
-/* Flowing Mesh Backdrop (GPU-isolated layers)                                */
-/* ========================================================================== */
-
-class _AppleMeshBackdrop extends StatefulWidget {
-  final String artworkUrl;
-  final ArtworkPalette palette;
-  final bool darken;
-  final bool animate;
-  final double opacity;
-
-  const _AppleMeshBackdrop({
-    required this.artworkUrl,
-    required this.palette,
-    required this.darken,
-    required this.animate,
-    required this.opacity,
-  });
-
-  @override
-  State<_AppleMeshBackdrop> createState() => _AppleMeshBackdropState();
-}
-
-class _AppleMeshBackdropState extends State<_AppleMeshBackdrop>
-    with TickerProviderStateMixin {
-  late final AnimationController _drift = AnimationController(
-    vsync: this,
-    duration: const Duration(seconds: 26),
-  );
-  late final AnimationController _palCtrl = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 900),
-    value: 1.0,
-  );
-  ArtworkPalette _from = ArtworkPalette.fallback;
-  ArtworkPalette _to = ArtworkPalette.fallback;
-
-  @override
-  void initState() {
-    super.initState();
-    _from = widget.palette;
-    _to = widget.palette;
-    if (widget.animate) _drift.repeat();
-  }
-
-  @override
-  void didUpdateWidget(_AppleMeshBackdrop oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!widget.palette.sameAs(_to)) {
-      _from = ArtworkPalette.lerp(_from, _to, _palCtrl.value);
-      _to = widget.palette;
-      _palCtrl.forward(from: 0.0);
-    }
-    if (widget.animate && !_drift.isAnimating) {
-      _drift.repeat();
-    } else if (!widget.animate && _drift.isAnimating) {
-      _drift.stop();
-    }
-  }
-
-  @override
-  void dispose() {
-    _drift.dispose();
-    _palCtrl.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final alpha = widget.opacity.clamp(0.0, 1.0);
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        // Pure GPU multi-lobe Apple Music mesh gradient blur (no ImageFiltered,
-        // no nested RepaintBoundary, 120Hz Impeller-safe).
-        AnimatedBuilder(
-          animation: Listenable.merge([_drift, _palCtrl]),
-          builder: (context, _) {
-            final pal = ArtworkPalette.lerp(
-              _from,
-              _to,
-              Curves.easeInOutCubic.transform(_palCtrl.value),
-            );
-            return CustomPaint(
-              painter: _MeshOrbPainter(
-                phase: _drift.value,
-                palette: pal,
-                opacity: alpha,
-              ),
-            );
-          },
-        ),
-        if (alpha > 0.005)
-          DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: widget.darken
-                    ? [
-                        Colors.black.withValues(alpha: 0.34 * alpha),
-                        Colors.black.withValues(alpha: 0.44 * alpha),
-                        Colors.black.withValues(alpha: 0.62 * alpha),
-                      ]
-                    : [
-                        Colors.black.withValues(alpha: 0.06 * alpha),
-                        Colors.black.withValues(alpha: 0.14 * alpha),
-                        Colors.black.withValues(alpha: 0.44 * alpha),
-                      ],
-                stops: const [0.0, 0.52, 1.0],
-              ),
-            ),
-          ),
-      ],
-    );
-  }
-}
-
-/// Paints a lush, seamlessly looping Apple Music-style fluid mesh gradient
-/// using 4 spatially sampled artwork quadrant lobes, a diagonal atmospheric
-/// base, and 2 softly pulsing luminous accent blooms with cubic falloff.
-class _MeshOrbPainter extends CustomPainter {
-  final double phase;
-  final ArtworkPalette palette;
-  final double opacity;
-
-  const _MeshOrbPainter({
-    required this.phase,
-    required this.palette,
-    required this.opacity,
-  });
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (opacity <= 0.005 || size.isEmpty) return;
-    final w = size.width;
-    final h = size.height;
-    final maxSide = math.max(w, h);
-    final a = phase * math.pi * 2.0;
-    final mesh = palette.resolvedMesh;
-
-    // 1. Deep seamless base gradient across the full viewport.
-    final baseRect = Offset.zero & size;
-    canvas.drawRect(
-      baseRect,
-      Paint()
-        ..shader = LinearGradient(
-          begin: Alignment(-0.4 + 0.5 * math.sin(a), -1.0),
-          end: Alignment(0.4 - 0.5 * math.cos(a), 1.0),
-          colors: [
-            mesh[0].withValues(alpha: opacity),
-            palette.dominant.withValues(alpha: 0.94 * opacity),
-            palette.secondary.withValues(alpha: opacity),
-          ],
-          stops: const [0.0, 0.48, 1.0],
-        ).createShader(baseRect),
-    );
-
-    void drawLobe(
-      Offset center,
-      double rx,
-      double ry,
-      Color color,
-      double alpha,
-    ) {
-      final rect = Rect.fromCenter(
-        center: center,
-        width: rx * 2.0,
-        height: ry * 2.0,
-      );
-      final effective = (alpha * opacity).clamp(0.0, 1.0);
-      final paint = Paint()
-        ..shader = RadialGradient(
-          colors: [
-            color.withValues(alpha: effective),
-            color.withValues(alpha: effective * 0.44),
-            color.withValues(alpha: 0.0),
-          ],
-          stops: const [0.0, 0.48, 1.0],
-        ).createShader(rect);
-      canvas.drawOval(rect, paint);
-    }
-
-    // 2. Four overlapping quadrant mesh lobes drifting in seamless Lissajous
-    //    orbits (integer frequency ratios => zero loop jump). Slightly
-    //    tighter radii preserve distinct liquid-marble color pockets.
-    drawLobe(
-      Offset(
-        w * (0.16 + 0.24 * math.sin(a)),
-        h * (0.16 + 0.16 * math.cos(a * 2.0)),
-      ),
-      maxSide * (0.68 + 0.08 * math.sin(a)),
-      maxSide * (0.58 + 0.07 * math.cos(a)),
-      mesh[0],
-      0.86,
-    );
-    drawLobe(
-      Offset(
-        w * (0.88 + 0.20 * math.cos(a)),
-        h * (0.28 + 0.20 * math.sin(a * 2.0)),
-      ),
-      maxSide * (0.66 + 0.08 * math.cos(a * 2.0)),
-      maxSide * (0.60 + 0.07 * math.sin(a)),
-      mesh[1],
-      0.82,
-    );
-    drawLobe(
-      Offset(
-        w * (0.18 + 0.26 * math.cos(a + 1.4)),
-        h * (0.78 + 0.14 * math.sin(a)),
-      ),
-      maxSide * (0.74 + 0.08 * math.sin(a * 2.0)),
-      maxSide * (0.60 + 0.06 * math.cos(a)),
-      mesh[2],
-      0.88,
-    );
-    drawLobe(
-      Offset(
-        w * (0.84 + 0.22 * math.sin(a + 0.9)),
-        h * (0.84 + 0.12 * math.cos(a)),
-      ),
-      maxSide * (0.68 + 0.08 * math.cos(a)),
-      maxSide * (0.62 + 0.08 * math.sin(a * 2.0)),
-      mesh[3],
-      0.84,
-    );
-
-    // 3. Two softly breathing blooms kept luminance-balanced for text contrast.
-    final bloomPulse = 0.5 + 0.5 * math.sin(a * 2.0);
-    drawLobe(
-      Offset(
-        w * (0.52 + 0.28 * math.sin(a + 0.6)),
-        h * (0.36 + 0.18 * math.cos(a)),
-      ),
-      maxSide * (0.50 + 0.08 * bloomPulse),
-      maxSide * (0.44 + 0.09 * (1.0 - bloomPulse)),
-      Color.lerp(palette.dominant, palette.accent, 0.34) ?? palette.accent,
-      0.34 + 0.10 * bloomPulse,
-    );
-    drawLobe(
-      Offset(
-        w * (0.44 + 0.26 * math.cos(a * 2.0 + 0.8)),
-        h * (0.62 + 0.18 * math.sin(a + 2.1)),
-      ),
-      maxSide * (0.48 + 0.07 * (1.0 - bloomPulse)),
-      maxSide * (0.42 + 0.08 * bloomPulse),
-      Color.lerp(palette.accent, palette.dominant, 0.35) ?? palette.accent,
-      0.18 + 0.08 * (1.0 - bloomPulse),
-    );
-  }
-
-  @override
-  bool shouldRepaint(_MeshOrbPainter oldDelegate) =>
-      oldDelegate.phase != phase ||
-      oldDelegate.palette != palette ||
-      oldDelegate.opacity != opacity;
 }
 
 class _HighResArt extends StatelessWidget {
@@ -2104,7 +2591,9 @@ class _AppleScrubberState extends State<_AppleScrubber> {
   );
 
   bool _dragging = false;
+  bool _cancelArmed = false;
   double _dragRatio = 0;
+  double _dragStartRatio = 0;
 
   @override
   Widget build(BuildContext context) {
@@ -2112,106 +2601,195 @@ class _AppleScrubberState extends State<_AppleScrubber> {
       valueListenable: widget.controller.progress,
       builder: (context, prog, _) {
         final durationMs = prog.duration.inMilliseconds;
-        final activeRatio = _dragging ? _dragRatio : prog.ratio;
+        final shownRatio =
+            _dragging ? (_cancelArmed ? _dragStartRatio : _dragRatio) : prog.ratio;
         final elapsed = _dragging
-            ? Duration(milliseconds: (durationMs * _dragRatio).round())
+            ? Duration(milliseconds: (durationMs * shownRatio).round())
             : prog.position;
         final remaining = durationMs > 0
             ? Duration(
                 milliseconds: math.max(0, durationMs - elapsed.inMilliseconds),
               )
             : Duration.zero;
-        final textColor = _dragging ? _kWhite : _kWhite.withValues(alpha: 0.56);
+        final textColor =
+            (_dragging && !_cancelArmed) ? _kWhite : _kWhite.withValues(alpha: 0.56);
 
-        return Column(
-          mainAxisSize: MainAxisSize.min,
+        return Stack(
+          clipBehavior: Clip.none,
           children: [
-            _CapsuleBar(
-              ratio: activeRatio,
-              active: _dragging,
-              onTapSeek: durationMs <= 0
-                  ? null
-                  : (r) {
-                      HapticFeedback.selectionClick();
-                      unawaited(
-                        widget.controller.seek(
-                          Duration(milliseconds: (durationMs * r).round()),
-                        ),
-                      );
-                    },
-              onScrubStart: durationMs <= 0
-                  ? null
-                  : (r) {
-                      HapticFeedback.selectionClick();
-                      setState(() {
-                        _dragging = true;
-                        _dragRatio = r;
-                      });
-                    },
-              onScrubUpdate: durationMs <= 0
-                  ? null
-                  : (r) => setState(() => _dragRatio = r),
-              onScrubEnd: durationMs <= 0
-                  ? null
-                  : (r) {
-                      final target = Duration(
-                        milliseconds: (durationMs * r).round(),
-                      );
-                      setState(() => _dragging = false);
-                      unawaited(widget.controller.seek(target));
-                    },
-            ),
-            const SizedBox(height: 6),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            Column(
+              mainAxisSize: MainAxisSize.min,
               children: [
-                AnimatedDefaultTextStyle(
-                  duration: const Duration(milliseconds: 140),
-                  style: TextStyle(
-                    color: textColor,
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w600,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
-                  child: Text(formatDuration(elapsed)),
-                ),
-                ValueListenableBuilder<bool>(
-                  valueListenable: _showTotalDuration,
-                  builder: (context, showTotal, _) {
-                    final rightLabel = durationMs <= 0
-                        ? '--:--'
-                        : showTotal
-                            ? formatDuration(prog.duration)
-                            : '-${formatDuration(remaining)}';
-                    return GlowSurface(
-                      onTap: () {
-                        HapticFeedback.selectionClick();
-                        _showTotalDuration.value = !showTotal;
-                      },
-                      tooltip: showTotal
-                          ? 'Show remaining time'
-                          : 'Show total duration',
-                      glowColor: _kWhite,
-                      glowSize: 48,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 2,
-                        vertical: 2,
-                      ),
-                      child: AnimatedDefaultTextStyle(
-                        duration: const Duration(milliseconds: 140),
-                        style: TextStyle(
-                          color: textColor,
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                        ),
-                        child: Text(rightLabel),
-                      ),
-                    );
+                _CapsuleBar(
+                  ratio: shownRatio,
+                  active: _dragging && !_cancelArmed,
+                  enableCancelZone: true,
+                  onTapSeek: durationMs <= 0
+                      ? null
+                      : (r) {
+                          HapticFeedback.selectionClick();
+                          unawaited(
+                            widget.controller.seek(
+                              Duration(milliseconds: (durationMs * r).round()),
+                            ),
+                          );
+                        },
+                  onScrubStart: durationMs <= 0
+                      ? null
+                      : (r) {
+                          HapticFeedback.selectionClick();
+                          setState(() {
+                            _dragging = true;
+                            _cancelArmed = false;
+                            _dragStartRatio = prog.ratio;
+                            _dragRatio = r;
+                          });
+                        },
+                  onScrubUpdate: durationMs <= 0
+                      ? null
+                      : (r) => setState(() => _dragRatio = r),
+                  onCancelArmedChanged: (armed) {
+                    if (armed == _cancelArmed) return;
+                    if (armed) {
+                      HapticFeedback.mediumImpact();
+                    } else {
+                      HapticFeedback.selectionClick();
+                    }
+                    setState(() => _cancelArmed = armed);
                   },
+                  onScrubEnd: durationMs <= 0
+                      ? null
+                      : (r) {
+                          final cancelled = _cancelArmed;
+                          setState(() {
+                            _dragging = false;
+                            _cancelArmed = false;
+                          });
+                          if (cancelled) return;
+                          final target = Duration(
+                            milliseconds: (durationMs * r).round(),
+                          );
+                          unawaited(widget.controller.seek(target));
+                        },
+                  onScrubCancel: () {
+                    if (!_dragging) return;
+                    setState(() {
+                      _dragging = false;
+                      _cancelArmed = false;
+                    });
+                  },
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    AnimatedDefaultTextStyle(
+                      duration: const Duration(milliseconds: 140),
+                      style: TextStyle(
+                        color: textColor,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                      child: Text(formatDuration(elapsed)),
+                    ),
+                    ValueListenableBuilder<bool>(
+                      valueListenable: _showTotalDuration,
+                      builder: (context, showTotal, _) {
+                        final rightLabel = durationMs <= 0
+                            ? '--:--'
+                            : showTotal
+                                ? formatDuration(prog.duration)
+                                : '-${formatDuration(remaining)}';
+                        return GlowSurface(
+                          onTap: () {
+                            HapticFeedback.selectionClick();
+                            _showTotalDuration.value = !showTotal;
+                          },
+                          tooltip: showTotal
+                              ? 'Show remaining time'
+                              : 'Show total duration',
+                          glowColor: _kWhite,
+                          glowSize: 48,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 2,
+                            vertical: 2,
+                          ),
+                          child: AnimatedDefaultTextStyle(
+                            duration: const Duration(milliseconds: 140),
+                            style: TextStyle(
+                              color: textColor,
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                            ),
+                            child: Text(rightLabel),
+                          ),
+                        );
+                      },
+                    ),
+                  ],
                 ),
               ],
             ),
+            // Floating frosted cross button above the seekbar while scrubbing;
+            // sliding the finger onto it cancels the seek without lifting.
+            // Mount BackdropFilter only while actively dragging so idle
+            // playback and Lyrics/Queue morphs pay zero hidden blur cost.
+            if (_dragging)
+              Positioned(
+                top: -54,
+                left: 0,
+                right: 0,
+                child: IgnorePointer(
+                  child: Center(
+                    child: TweenAnimationBuilder<double>(
+                      tween: Tween<double>(begin: 0.0, end: 1.0),
+                      duration: const Duration(milliseconds: 160),
+                      curve: Curves.easeOutCubic,
+                      builder: (context, enter, child) => Opacity(
+                        opacity: enter,
+                        child: Transform.scale(
+                          scale: ui.lerpDouble(0.72, 1.0, enter)!,
+                          child: child,
+                        ),
+                      ),
+                      child: AnimatedScale(
+                        scale: _cancelArmed ? 1.18 : 1.0,
+                        duration: const Duration(milliseconds: 170),
+                        curve: const Cubic(0.22, 1.0, 0.36, 1.0),
+                        child: ClipOval(
+                          child: BackdropFilter(
+                            filter: ui.ImageFilter.blur(
+                              sigmaX: 16,
+                              sigmaY: 16,
+                            ),
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 140),
+                              width: 42,
+                              height: 42,
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: _cancelArmed
+                                    ? Colors.white.withValues(alpha: 0.94)
+                                    : Colors.black.withValues(alpha: 0.38),
+                              ),
+                              child: Icon(
+                                Icons.close_rounded,
+                                size: 21,
+                                color: _cancelArmed
+                                    ? const Color(0xFF1C1C1E)
+                                    : _kWhite,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
           ],
         );
       },
@@ -2271,18 +2849,24 @@ class _AppleVolumeRowState extends State<_AppleVolumeRow> {
 class _CapsuleBar extends StatelessWidget {
   final double ratio;
   final bool active;
+  final bool enableCancelZone;
   final ValueChanged<double>? onTapSeek;
   final ValueChanged<double>? onScrubStart;
   final ValueChanged<double>? onScrubUpdate;
   final ValueChanged<double>? onScrubEnd;
+  final VoidCallback? onScrubCancel;
+  final ValueChanged<bool>? onCancelArmedChanged;
 
   const _CapsuleBar({
     required this.ratio,
     required this.active,
+    this.enableCancelZone = false,
     this.onTapSeek,
     this.onScrubStart,
     this.onScrubUpdate,
     this.onScrubEnd,
+    this.onScrubCancel,
+    this.onCancelArmedChanged,
   });
 
   @override
@@ -2292,6 +2876,67 @@ class _CapsuleBar extends StatelessWidget {
         final width = math.max(1.0, constraints.maxWidth);
         double ratioFor(double dx) => (dx / width).clamp(0.0, 1.0);
         final height = active ? 13.0 : 7.0;
+        final cancelCenter = Offset(width / 2.0, -33.0);
+
+        void checkCancelZone(Offset pos) {
+          if (!enableCancelZone || onCancelArmedChanged == null) return;
+          final armed = (pos - cancelCenter).distance <= 38.0;
+          onCancelArmedChanged!(armed);
+        }
+
+        final bar = SizedBox(
+          height: 22,
+          child: Center(
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 140),
+              curve: Curves.easeOutCubic,
+              height: height,
+              width: double.infinity,
+              decoration: BoxDecoration(
+                color: _kWhite.withValues(alpha: active ? 0.28 : 0.20),
+                borderRadius: BorderRadius.circular(999),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  if (ratio > 0)
+                    FractionallySizedBox(
+                      alignment: Alignment.centerLeft,
+                      widthFactor: ratio.clamp(0.0, 1.0),
+                      child: ColoredBox(
+                        color: active
+                            ? _kWhite
+                            : _kWhite.withValues(alpha: 0.80),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        );
+
+        if (enableCancelZone) {
+          return GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapUp: onTapSeek == null
+                ? null
+                : (d) => onTapSeek!(ratioFor(d.localPosition.dx)),
+            onPanStart: onScrubStart == null
+                ? null
+                : (d) => onScrubStart!(ratioFor(d.localPosition.dx)),
+            onPanUpdate: onScrubUpdate == null
+                ? null
+                : (d) {
+                    checkCancelZone(d.localPosition);
+                    onScrubUpdate!(ratioFor(d.localPosition.dx));
+                  },
+            onPanEnd:
+                onScrubEnd == null ? null : (_) => onScrubEnd!(ratio),
+            onPanCancel: onScrubCancel,
+            child: bar,
+          );
+        }
 
         return GestureDetector(
           behavior: HitTestBehavior.opaque,
@@ -2308,37 +2953,7 @@ class _CapsuleBar extends StatelessWidget {
               onScrubEnd == null ? null : (_) => onScrubEnd!(ratio),
           onHorizontalDragCancel:
               onScrubEnd == null ? null : () => onScrubEnd!(ratio),
-          child: SizedBox(
-            height: 22,
-            child: Center(
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 140),
-                curve: Curves.easeOutCubic,
-                height: height,
-                width: double.infinity,
-                decoration: BoxDecoration(
-                  color: _kWhite.withValues(alpha: active ? 0.28 : 0.20),
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                clipBehavior: Clip.antiAlias,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    if (ratio > 0)
-                      FractionallySizedBox(
-                        alignment: Alignment.centerLeft,
-                        widthFactor: ratio.clamp(0.0, 1.0),
-                        child: ColoredBox(
-                          color: active
-                              ? _kWhite
-                              : _kWhite.withValues(alpha: 0.80),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-            ),
-          ),
+          child: bar,
         );
       },
     );
@@ -2508,11 +3123,13 @@ class _MarqueeText extends StatefulWidget {
   final String text;
   final TextStyle style;
   final TextDirection textDirection;
+  final bool freeze;
 
   const _MarqueeText({
     required this.text,
     required this.style,
     required this.textDirection,
+    this.freeze = false,
   });
 
   @override
@@ -2534,7 +3151,8 @@ class _MarqueeTextState extends State<_MarqueeText> {
   void didUpdateWidget(_MarqueeText oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.text != widget.text ||
-        oldWidget.textDirection != widget.textDirection) {
+        oldWidget.textDirection != widget.textDirection ||
+        (widget.freeze && !oldWidget.freeze)) {
       _stopLoop();
       if (_scroll.hasClients) _scroll.jumpTo(0.0);
     }
@@ -2595,6 +3213,22 @@ class _MarqueeTextState extends State<_MarqueeText> {
 
   @override
   Widget build(BuildContext context) {
+    if (widget.freeze) {
+      return Directionality(
+        textDirection: widget.textDirection,
+        child: Align(
+          alignment: widget.textDirection == TextDirection.rtl
+              ? Alignment.centerRight
+              : Alignment.centerLeft,
+          child: Text(
+            widget.text,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: widget.style,
+          ),
+        ),
+      );
+    }
     final textScaler = MediaQuery.textScalerOf(context);
     return LayoutBuilder(
       builder: (context, constraints) {

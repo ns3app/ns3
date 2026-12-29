@@ -19,6 +19,26 @@ Future<String> filesDir() async {
   return path;
 }
 
+/// App-private cache directory provided by MainActivity.
+Future<String> cacheDir() async {
+  final path = await _paths.invokeMethod<String>('cacheDir');
+  if (path == null) throw StateError('cacheDir unavailable');
+  return path;
+}
+
+/// Shares a PNG file inside `<cacheDir>/shared/` via Android's share sheet.
+Future<bool> shareImageFile(String path, {String text = ''}) async {
+  try {
+    return await _paths.invokeMethod<bool>('shareImage', {
+          'path': path,
+          'text': text,
+        }) ??
+        false;
+  } catch (_) {
+    return false;
+  }
+}
+
 /// Device / OS / permission snapshot used in startup diagnostics.
 Future<Map<String, dynamic>> systemInfo() async {
   try {
@@ -154,4 +174,14 @@ Future<void> broadcastAudioEffectSession({
       'open': open,
     });
   } catch (_) {}
+}
+
+/// Opens the system image picker and returns the selected image bytes (capped
+/// at 20 MB on the native side), or `null` when cancelled or unavailable.
+Future<Uint8List?> pickImageBytes() async {
+  try {
+    return await _paths.invokeMethod<Uint8List>('pickProfileImage');
+  } catch (_) {
+    return null;
+  }
 }

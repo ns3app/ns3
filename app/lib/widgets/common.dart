@@ -59,12 +59,14 @@ class Ns3Logo extends StatelessWidget {
   }
 }
 
-/// Mornye-style tab header: 120dp expanded bar with a left-aligned 28dp bold
+/// Collapsing tab header: 120dp expanded bar with a left-aligned 28dp bold
 /// title that shrinks continuously to a 56dp bar / 20dp title as the first
 /// 64dp of content is scrolled, and returns as you scroll back to the top.
 class BigHeader extends StatelessWidget {
   final String title;
+  final Widget? leading;
   final Widget? trailing;
+  final double? collapsedTrailingReserve;
 
   /// 0 = fully expanded (120dp / 28dp title), 1 = collapsed (56dp / 20dp).
   final ValueListenable<double> progress;
@@ -73,7 +75,9 @@ class BigHeader extends StatelessWidget {
     super.key,
     required this.title,
     required this.progress,
+    this.leading,
     this.trailing,
+    this.collapsedTrailingReserve,
   });
 
   @override
@@ -93,6 +97,68 @@ class BigHeader extends StatelessWidget {
         final tint =
             Color.lerp(scheme.surface, scheme.surfaceContainerHigh, t)!;
         final alpha = 1.0 - 0.45 * t;
+        final titleStyle = theme.textTheme.headlineMedium?.copyWith(
+          fontSize: fontSize,
+          fontWeight: FontWeight.w700,
+          letterSpacing: -0.7 + 0.4 * t,
+          color: scheme.onSurface,
+        );
+        final titleWidget = Text(
+          title,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          textScaler: MediaQuery.textScalerOf(
+            context,
+          ).clamp(maxScaleFactor: 1.25),
+          style: titleStyle,
+        );
+
+        Widget content;
+        if (leading == null) {
+          content = Padding(
+            padding: const EdgeInsets.fromLTRB(24, 0, 16, 16),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Expanded(child: titleWidget),
+                if (trailing != null) ...[
+                  const SizedBox(width: 12),
+                  trailing!,
+                ],
+              ],
+            ),
+          );
+        } else {
+          final trailingReserve =
+              collapsedTrailingReserve ?? (trailing == null ? 0.0 : 52.0);
+          content = Padding(
+            padding: EdgeInsets.only(top: top),
+            child: Stack(
+              children: [
+                Positioned(
+                  left: 4,
+                  right: 6,
+                  top: 0,
+                  height: 56,
+                  child: Row(
+                    children: [
+                      leading!,
+                      const Spacer(),
+                      if (trailing != null) trailing!,
+                    ],
+                  ),
+                ),
+                Positioned(
+                  left: ui.lerpDouble(24.0, 56.0, t)!,
+                  right: ui.lerpDouble(16.0, 16.0 + trailingReserve, t)!,
+                  bottom: 16,
+                  child: titleWidget,
+                ),
+              ],
+            ),
+          );
+        }
+
         return SizedBox(
           height: height,
           child: ClipRect(
@@ -100,32 +166,7 @@ class BigHeader extends StatelessWidget {
               filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
               child: Container(
                 color: tint.withValues(alpha: alpha),
-                padding: const EdgeInsets.fromLTRB(24, 0, 16, 16),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    Expanded(
-                      child: Text(
-                        title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        textScaler: MediaQuery.textScalerOf(
-                          context,
-                        ).clamp(maxScaleFactor: 1.25),
-                        style: theme.textTheme.headlineMedium?.copyWith(
-                          fontSize: fontSize,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: -0.7 + 0.4 * t,
-                          color: scheme.onSurface,
-                        ),
-                      ),
-                    ),
-                    if (trailing != null) ...[
-                      const SizedBox(width: 12),
-                      trailing!,
-                    ],
-                  ],
-                ),
+                child: content,
               ),
             ),
           ),
@@ -135,9 +176,25 @@ class BigHeader extends StatelessWidget {
   }
 }
 
-/// Normal Mornye scroll-linked header collapse: follows scroll offset from
+/// Borderless glowing back button for sub-screens using [BigHeader].
+class BigHeaderBackButton extends StatelessWidget {
+  final VoidCallback? onPressed;
+
+  const BigHeaderBackButton({super.key, this.onPressed});
+
+  @override
+  Widget build(BuildContext context) {
+    return GlowIconButton(
+      tooltip: 'Back',
+      icon: const Icon(Icons.arrow_back_rounded),
+      onPressed: onPressed ?? () => Navigator.of(context).maybePop(),
+    );
+  }
+}
+
+/// Scroll-linked header collapse: follows scroll offset from
 /// the top (0 → 64px maps to expanded → collapsed), no direction snapping.
-mixin MornyeHeaderScroll<T extends StatefulWidget> on State<T> {
+mixin CollapsingHeaderScroll<T extends StatefulWidget> on State<T> {
   final ValueNotifier<double> headerProgress = ValueNotifier(0);
 
   @override

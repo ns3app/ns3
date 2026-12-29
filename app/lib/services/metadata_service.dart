@@ -10,6 +10,9 @@ import '../paths.dart';
 import 'app_log.dart';
 import 'library_store.dart';
 
+/// Optional MusicBrainz lookup hook (injectable in tests).
+typedef MusicBrainzLookup = Future<Track?> Function(Track track);
+
 /// Persisted metadata enrichment cache + multi-provider merge service.
 ///
 /// Lookup order for a track:
@@ -27,8 +30,10 @@ class MetadataService {
   MetadataService._({
     String? baseDirectory,
     bool? useMusicBrainz,
+    MusicBrainzLookup? musicBrainzLookup,
   })  : _baseDirOverride = baseDirectory,
-        _useMusicBrainzOverride = useMusicBrainz;
+        _useMusicBrainzOverride = useMusicBrainz,
+        _musicBrainzLookupOverride = musicBrainzLookup;
 
   static final MetadataService instance = MetadataService._();
 
@@ -38,10 +43,12 @@ class MetadataService {
   factory MetadataService.test({
     String? baseDirectory,
     bool useMusicBrainz = false,
+    MusicBrainzLookup? musicBrainzLookup,
   }) =>
       MetadataService._(
         baseDirectory: baseDirectory,
         useMusicBrainz: useMusicBrainz,
+        musicBrainzLookup: musicBrainzLookup,
       );
 
   static const int _maxCacheEntries = 1200;
@@ -50,6 +57,7 @@ class MetadataService {
 
   final String? _baseDirOverride;
   final bool? _useMusicBrainzOverride;
+  final MusicBrainzLookup? _musicBrainzLookupOverride;
 
   bool get useMusicBrainz =>
       _useMusicBrainzOverride ?? LibraryStore.instance.useMusicBrainz;
@@ -150,7 +158,9 @@ class MetadataService {
         'enrichment failed for ${track.id}: $error',
       );
       return _cache[key]?.track ?? track;
-    }).whenComplete(() => _inflight.remove(key));
+    }).whenComplete(() {
+      _inflight.remove(key);
+    });
     _inflight[key] = future;
     return future;
   }
@@ -210,7 +220,8 @@ class MetadataService {
     // 3. Optional MusicBrainz fallback.
     if (!skipExternal && !skipBuiltIn && useMusicBrainz) {
       try {
-        final mb = await _lookupMusicBrainz(result);
+        final lookup = _musicBrainzLookupOverride ?? _lookupMusicBrainz;
+        final mb = await lookup(result);
         if (mb != null) result = result.withMetadataFrom(mb, 'musicbrainz');
       } catch (error) {
         AppLog.instance.debug('metadata', 'MusicBrainz lookup skipped: $error');

@@ -24,6 +24,7 @@ import 'artwork_palette.dart';
 import 'audio_handler.dart';
 import 'downloads_manager.dart';
 import 'library_store.dart';
+import 'listening_rewind.dart';
 import 'lyrics_service.dart';
 import 'metadata_service.dart';
 import 'song_cache.dart';
@@ -145,6 +146,8 @@ class PlayerController extends ChangeNotifier {
   bool _advancing = false;
   int _loadToken = 0;
   String? _lastStateLog;
+  bool? _lastPublishedLiked;
+  bool _libraryListenerAttached = false;
   bool _autoplayRecommendations = true;
   bool _loadingRecommendations = false;
   String? _recommendationSeedId;
@@ -176,6 +179,7 @@ class PlayerController extends ChangeNotifier {
 
   // Local session persistence (restores queue + position without auto-playing).
   Timer? _sessionSaveTimer;
+  Timer? _listeningFlushTimer;
   int _lastSessionSaveMs = 0;
   String? _pendingRestoreTrackId;
   Duration? _pendingRestorePosition;
@@ -232,8 +236,20 @@ class PlayerController extends ChangeNotifier {
   void attach(BackendClient backend) {
     _backend = backend;
     MetadataService.instance.attach(backend);
+    if (!_libraryListenerAttached) {
+      _libraryListenerAttached = true;
+      LibraryStore.instance.addListener(_onLibraryChanged);
+    }
     unawaited(SongCacheManager.instance.init());
     unawaited(_restoreSession());
+  }
+
+  void _onLibraryChanged() {
+    final active = current;
+    final liked = active != null && LibraryStore.instance.isLiked(active.id);
+    if (_lastPublishedLiked != liked) {
+      _publishState();
+    }
   }
 
   void _emitProgress({bool force = false}) {
@@ -631,6 +647,8 @@ class PlayerController extends ChangeNotifier {
       _index = 0;
     }
     _recommendationSeedId = null;
+    _pendingRestoreTrackId = null;
+    _pendingRestorePosition = null;
     _publishQueue();
     await _loadCurrent();
   }
@@ -644,6 +662,8 @@ class PlayerController extends ChangeNotifier {
       _pushShuffleHistory(_index);
     }
     _index = index;
+    _pendingRestoreTrackId = null;
+    _pendingRestorePosition = null;
     _publishQueue();
     await _loadCurrent();
   }
@@ -764,11 +784,14 @@ class PlayerController extends ChangeNotifier {
     final token = ++_loadToken;
     final stopwatch = Stopwatch()..start();
     final restorePos = initialPosition ??
-        (_pendingRestoreTrackId == track.id ? _pendingRestorePosition : null);
-    if (_pendingRestoreTrackId == track.id) {
-      _pendingRestoreTrackId = null;
-      _pendingRestorePosition = null;
-    }
+        (!autoAdvance && !isRetry && _pendingRestoreTrackId == track.id
+            ? _pendingRestorePosition
+            : null);
+    // Always clear pending session restore once any track begins loading so a
+    // stale position can never leak into a later track during auto-advance.
+    _pendingRestoreTrackId = null;
+    _pendingRestorePosition = null;
+    _seekHoldUntilMs = 0;
     if (!isRetry) _midStreamRetryTrackId = null;
     _loading = true;
     _needsReload = false;
@@ -840,10 +863,12 @@ class PlayerController extends ChangeNotifier {
           if (offline.isHls) {
             await _player.setAudioSource(
               HlsAudioSource(offline.uri, tag: merged),
+              initialPosition: restorePos ?? Duration.zero,
             );
           } else {
             await _player.setAudioSource(
               AudioSource.uri(offline.uri, tag: merged),
+              initialPosition: restorePos ?? Duration.zero,
             );
           }
           playedOffline = true;
@@ -867,10 +892,12 @@ class PlayerController extends ChangeNotifier {
           if (cached.isHls) {
             await _player.setAudioSource(
               HlsAudioSource(cached.uri, tag: merged),
+              initialPosition: restorePos ?? Duration.zero,
             );
           } else {
             await _player.setAudioSource(
               AudioSource.uri(cached.uri, tag: merged),
+              initialPosition: restorePos ?? Duration.zero,
             );
           }
           playedFromCache = true;
@@ -943,6 +970,7 @@ class PlayerController extends ChangeNotifier {
           try {
             await _player.setAudioSource(
               HlsAudioSource(uri, headers: effectiveHeaders, tag: merged),
+              initialPosition: restorePos ?? Duration.zero,
             );
           } catch (hlsError) {
             final fallbackMaster = info.hlsMasterUrl;
@@ -959,6 +987,7 @@ class PlayerController extends ChangeNotifier {
                   headers: effectiveHeaders,
                   tag: merged,
                 ),
+                initialPosition: restorePos ?? Duration.zero,
               );
             } else {
               rethrow;
@@ -971,6 +1000,7 @@ class PlayerController extends ChangeNotifier {
               headers: effectiveHeaders,
               tag: merged,
             ),
+            initialPosition: restorePos ?? Duration.zero,
           );
         }
       }
@@ -986,6 +1016,14 @@ class PlayerController extends ChangeNotifier {
           _lastPosition = restorePos;
           _emitProgress(force: true);
         } catch (_) {}
+      } else {
+        if (_player.position > const Duration(milliseconds: 500)) {
+          try {
+            await _player.seek(Duration.zero);
+          } catch (_) {}
+        }
+        _lastPosition = Duration.zero;
+        _emitProgress(force: true);
       }
 
       if (_speed != 1.0) {
@@ -1294,10 +1332,12 @@ class PlayerController extends ChangeNotifier {
               if (cached.isHls) {
                 await _player.setAudioSource(
                   HlsAudioSource(cached.uri, tag: track),
+                  initialPosition: Duration.zero,
                 );
               } else {
                 await _player.setAudioSource(
                   AudioSource.uri(cached.uri, tag: track),
+                  initialPosition: Duration.zero,
                 );
               }
               _playingFromCache = true;
@@ -2030,6 +2070,40 @@ class PlayerController extends ChangeNotifier {
     });
   }
 
+  /// Cycles notification playback mode in order:
+  /// Repeat off -> Repeat all -> Repeat one -> Shuffle play -> Repeat off.
+  void cycleNotificationPlaybackMode() {
+    if (_shuffle) {
+      _shuffle = false;
+      _shuffleHistory.clear();
+      _loopMode = LoopMode.off;
+    } else {
+      switch (_loopMode) {
+        case LoopMode.off:
+          _loopMode = LoopMode.all;
+          break;
+        case LoopMode.all:
+          _loopMode = LoopMode.one;
+          break;
+        case LoopMode.one:
+          _loopMode = LoopMode.off;
+          _shuffle = true;
+          break;
+      }
+    }
+    _scheduleSessionSave();
+    notifyListeners();
+    _publishState();
+  }
+
+  /// Toggles liked/favorite status for the currently active track.
+  Future<void> toggleLikeCurrent() async {
+    final track = current;
+    if (track == null) return;
+    await LibraryStore.instance.toggleLike(track);
+    _publishState();
+  }
+
   MediaItem _mediaItemFor(Track track) => MediaItem(
         id: track.id,
         title: track.name,
@@ -2048,6 +2122,33 @@ class PlayerController extends ChangeNotifier {
     if (item == null) return;
     audioHandler.mediaItem.add(_mediaItemFor(item));
     ArtworkCache.instance.pin(item.images);
+  }
+
+  void _syncListeningRecorder() {
+    final active = current;
+    final actuallyPlaying = active != null &&
+        _playIntent &&
+        !_loading &&
+        _error == null &&
+        _processing == ProcessingState.ready &&
+        _player.playing;
+    listeningRecorder.update(
+      active == null ? null : ListeningTrack.fromTrack(active),
+      playing: actuallyPlaying,
+      ended: _processing == ProcessingState.completed,
+    );
+    if (actuallyPlaying) {
+      _listeningFlushTimer ??= Timer.periodic(
+        const Duration(seconds: 30),
+        (_) => unawaited(listeningRecorder.flush()),
+      );
+    } else {
+      _listeningFlushTimer?.cancel();
+      _listeningFlushTimer = null;
+      if (!listeningRecorder.idle) {
+        unawaited(listeningRecorder.flush());
+      }
+    }
   }
 
   void _publishQueue() {
@@ -2080,11 +2181,45 @@ class PlayerController extends ChangeNotifier {
             'track=${current?.id ?? '-'} idx=$_index/${_queue.length}',
       );
     }
+    final liked = hasTrack && LibraryStore.instance.isLiked(current!.id);
+    _lastPublishedLiked = liked;
+    _syncListeningRecorder();
+    final modeControl = _shuffle
+        ? MediaControl.custom(
+            androidIcon: 'drawable/ic_media_shuffle',
+            label: 'Shuffle play',
+            name: 'cycle_mode',
+          )
+        : switch (_loopMode) {
+            LoopMode.off => MediaControl.custom(
+                androidIcon: 'drawable/ic_media_repeat_off',
+                label: 'Repeat off',
+                name: 'cycle_mode',
+              ),
+            LoopMode.all => MediaControl.custom(
+                androidIcon: 'drawable/ic_media_repeat_all',
+                label: 'Repeat all',
+                name: 'cycle_mode',
+              ),
+            LoopMode.one => MediaControl.custom(
+                androidIcon: 'drawable/ic_media_repeat_one',
+                label: 'Repeat one',
+                name: 'cycle_mode',
+              ),
+          };
+    final likeControl = MediaControl.custom(
+      androidIcon: liked
+          ? 'drawable/ic_media_heart_filled'
+          : 'drawable/ic_media_heart_outline',
+      label: liked ? 'Unlike' : 'Like',
+      name: 'toggle_like',
+    );
     final controls = <MediaControl>[
+      modeControl,
       MediaControl.skipToPrevious,
       if (playing) MediaControl.pause else MediaControl.play,
       MediaControl.skipToNext,
-      if (hasTrack) MediaControl.stop,
+      likeControl,
     ];
     final repeatMode = switch (_loopMode) {
       LoopMode.off => AudioServiceRepeatMode.none,
@@ -2104,7 +2239,7 @@ class PlayerController extends ChangeNotifier {
           MediaAction.skipToPrevious,
           MediaAction.stop,
         },
-        androidCompactActionIndices: const [0, 1, 2],
+        androidCompactActionIndices: const [1, 2, 3],
         processingState: state,
         playing: playing,
         updatePosition: _player.position,

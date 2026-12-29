@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../backend.dart';
 import '../services/app_log.dart';
+import '../services/extension_health.dart';
 import '../services/extension_settings.dart';
 import '../widgets/extension_settings_form.dart';
 
@@ -118,6 +119,7 @@ class _ExtensionsScreenState extends State<ExtensionsScreen> {
   bool _installingPackage = false;
   String? _busyExtension;
   String? _busyEntryId;
+  bool _retryingHealth = false;
 
   @override
   void initState() {
@@ -293,6 +295,34 @@ class _ExtensionsScreenState extends State<ExtensionsScreen> {
     }
   }
 
+  Future<void> _retryFailedExtensions() async {
+    if (_retryingHealth) return;
+    setState(() => _retryingHealth = true);
+    try {
+      await widget.backend.retryFailedExtensions();
+      await _syncSettings();
+      if (!mounted) return;
+      setState(() {});
+      _toast('Failed extensions retried');
+    } catch (error, stack) {
+      AppLog.instance.error(
+        'extensions',
+        'retrying failed extensions failed',
+        error,
+        stack,
+      );
+      if (mounted) _toast('Retry failed: ${_cleanError(error)}');
+    } finally {
+      if (mounted) setState(() => _retryingHealth = false);
+    }
+  }
+
+  void _resetProviderHealth() {
+    widget.backend.resetProviderHealth();
+    setState(() {});
+    _toast('Provider circuit breakers reset');
+  }
+
   Future<void> _toggleExtension(ExtensionInfo info, bool enabled) async {
     if (_busyExtension != null) return;
     setState(() => _busyExtension = info.name);
@@ -395,6 +425,7 @@ class _ExtensionsScreenState extends State<ExtensionsScreen> {
         ? const <RegistryEntryInfo>[]
         : widget.backend.availableUpdates(registry.url);
     final updateIds = updates.map((entry) => entry.id).toSet();
+    final health = widget.backend.healthReport;
 
     return Scaffold(
       appBar: AppBar(
@@ -423,6 +454,8 @@ class _ExtensionsScreenState extends State<ExtensionsScreen> {
             loaded: loaded,
             errors: startupErrors.length,
           ),
+          const SizedBox(height: 12),
+          _buildHealthCard(context, health),
           if (startupErrors.isNotEmpty) ...[
             const SizedBox(height: 12),
             _ErrorPanel(
@@ -497,6 +530,150 @@ class _ExtensionsScreenState extends State<ExtensionsScreen> {
               ),
             ),
           ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildHealthCard(BuildContext context, ExtensionHealthReport health) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final issues = health.issueEntries;
+    final hasFailure =
+        health.failedCount > 0 || health.startupErrors.isNotEmpty;
+    final hasCircuits = health.openCircuitCount > 0;
+    final accent = health.hasIssues ? scheme.tertiary : scheme.primary;
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainer,
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(
+          color: accent.withValues(alpha: 0.28),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                health.hasIssues
+                    ? Icons.monitor_heart_outlined
+                    : Icons.verified_rounded,
+                size: 20,
+                color: accent,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Extension health',
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      health.summaryLabel,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (issues.isEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                health.entries.isEmpty
+                    ? 'Install an extension to start health monitoring.'
+                    : 'Enabled extensions are loaded and provider circuits are '
+                        'closed.',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                  height: 1.35,
+                ),
+              ),
+            )
+          else
+            for (final entry in issues) ...[
+              const SizedBox(height: 8),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+                decoration: BoxDecoration(
+                  color: entry.status == ExtensionHealthStatus.failed
+                      ? scheme.errorContainer
+                      : scheme.tertiaryContainer,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '${entry.displayName} • ${entry.status.label}',
+                      style: theme.textTheme.labelLarge?.copyWith(
+                        fontWeight: FontWeight.w800,
+                        color: entry.status == ExtensionHealthStatus.failed
+                            ? scheme.onErrorContainer
+                            : scheme.onTertiaryContainer,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      [
+                        entry.statusDetail,
+                        if (entry.unsupportedMethodCount > 0)
+                          '${entry.unsupportedMethodCount} unsupported calls cached',
+                      ].join(' • '),
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: entry.status == ExtensionHealthStatus.failed
+                            ? scheme.onErrorContainer
+                            : scheme.onTertiaryContainer,
+                        height: 1.35,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          if (hasFailure || hasCircuits) ...[
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                if (hasFailure)
+                  FilledButton.tonalIcon(
+                    onPressed: _retryingHealth ? null : _retryFailedExtensions,
+                    icon: _retryingHealth
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.restart_alt_rounded, size: 18),
+                    label: Text(
+                      _retryingHealth ? 'Retrying…' : 'Retry failed',
+                    ),
+                  ),
+                if (hasCircuits)
+                  OutlinedButton.icon(
+                    onPressed: _resetProviderHealth,
+                    icon: const Icon(Icons.electric_bolt_rounded, size: 18),
+                    label: const Text('Reset circuits'),
+                  ),
+              ],
+            ),
+          ],
         ],
       ),
     );

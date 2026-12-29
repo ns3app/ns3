@@ -37,30 +37,51 @@ class Ns3AudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
   @override
   Future<void> setShuffleMode(AudioServiceShuffleMode shuffleMode) => _run(
-    'setShuffleMode ${shuffleMode.name}',
-    () async {
-      _controller.setShuffle(shuffleMode != AudioServiceShuffleMode.none);
-    },
-  );
+        'setShuffleMode ${shuffleMode.name}',
+        () async {
+          _controller.setShuffle(shuffleMode != AudioServiceShuffleMode.none);
+        },
+      );
 
   @override
   Future<void> setRepeatMode(AudioServiceRepeatMode repeatMode) => _run(
-    'setRepeatMode ${repeatMode.name}',
-    () async {
-      final mode = switch (repeatMode) {
-        AudioServiceRepeatMode.one => LoopMode.one,
-        AudioServiceRepeatMode.all || AudioServiceRepeatMode.group => LoopMode.all,
-        AudioServiceRepeatMode.none => LoopMode.off,
-      };
-      _controller.setLoopMode(mode);
-    },
-  );
+        'setRepeatMode ${repeatMode.name}',
+        () async {
+          final mode = switch (repeatMode) {
+            AudioServiceRepeatMode.one => LoopMode.one,
+            AudioServiceRepeatMode.all ||
+            AudioServiceRepeatMode.group =>
+              LoopMode.all,
+            AudioServiceRepeatMode.none => LoopMode.off,
+          };
+          _controller.setLoopMode(mode);
+        },
+      );
 
   @override
   Future<void> seek(Duration position) => _run(
-    'seek ${position.inMilliseconds}ms',
-    () => _controller.seek(position),
-  );
+        'seek ${position.inMilliseconds}ms',
+        () => _controller.seek(position),
+      );
+
+  @override
+  Future<dynamic> customAction(
+    String name, [
+    Map<String, dynamic>? extras,
+  ]) async {
+    switch (name) {
+      case 'cycle_mode':
+        await _run('cycle_mode', () async {
+          _controller.cycleNotificationPlaybackMode();
+        });
+        break;
+      case 'toggle_like':
+        await _run('toggle_like', _controller.toggleLikeCurrent);
+        break;
+      default:
+        return super.customAction(name, extras);
+    }
+  }
 
   Future<void> _run(String label, Future<void> Function() action) async {
     AppLog.instance.info('audio', 'media action: $label');

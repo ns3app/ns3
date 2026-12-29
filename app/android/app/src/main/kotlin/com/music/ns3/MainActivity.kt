@@ -12,13 +12,16 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.Settings
+import androidx.core.content.FileProvider
 import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 
 class MainActivity : AudioServiceActivity() {
     private var pendingPermissionResult: MethodChannel.Result? = null
     private var pendingAudioPermissionResult: MethodChannel.Result? = null
+    private var pendingImageResult: MethodChannel.Result? = null
     private var channel: MethodChannel? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -29,6 +32,12 @@ class MainActivity : AudioServiceActivity() {
         methodChannel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "filesDir" -> result.success(filesDir.absolutePath)
+                "cacheDir" -> result.success(cacheDir.absolutePath)
+                "shareImage" -> {
+                    val path = call.argument<String>("path") ?: ""
+                    val text = call.argument<String>("text") ?: ""
+                    result.success(shareImage(path, text))
+                }
                 "systemInfo" -> result.success(systemInfo())
                 "requestNotificationPermission" -> requestNotificationPermission(result)
                 "notificationStatus" -> result.success(notificationStatus())
@@ -70,6 +79,7 @@ class MainActivity : AudioServiceActivity() {
                     broadcastAudioEffectSession(sessionId, open)
                     result.success(null)
                 }
+                "pickProfileImage" -> pickProfileImage(result)
                 else -> result.notImplemented()
             }
         }
@@ -119,6 +129,74 @@ class MainActivity : AudioServiceActivity() {
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun pickProfileImage(result: MethodChannel.Result) {
+        pendingImageResult?.success(null)
+        pendingImageResult = result
+        try {
+            val intent = if (Build.VERSION.SDK_INT >= 33) {
+                Intent(MediaStore.ACTION_PICK_IMAGES).apply {
+                    type = "image/*"
+                }
+            } else {
+                Intent(Intent.ACTION_GET_CONTENT).apply {
+                    type = "image/*"
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                }
+            }
+            startActivityForResult(intent, 1003)
+        } catch (_: Exception) {
+            try {
+                val fallback = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    type = "image/*"
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                }
+                startActivityForResult(fallback, 1003)
+            } catch (e: Exception) {
+                log("warn", "pickProfileImage launch failed: ${e.message}")
+                pendingImageResult?.success(null)
+                pendingImageResult = null
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != 1003) return
+        val callback = pendingImageResult ?: return
+        pendingImageResult = null
+        val uri = if (resultCode == RESULT_OK) data?.data else null
+        if (uri == null) {
+            callback.success(null)
+            return
+        }
+        Thread {
+            val bytes = try {
+                val maxBytes = 20 * 1024 * 1024
+                contentResolver.openInputStream(uri)?.use { input ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        total += read
+                        if (total > maxBytes) {
+                            throw IllegalStateException("Photo too large")
+                        }
+                        out.write(buf, 0, read)
+                    }
+                    out.toByteArray()
+                }
+            } catch (e: Exception) {
+                log("warn", "pickProfileImage read failed: ${e.message}")
+                null
+            }
+            runOnUiThread { callback.success(bytes) }
+        }.start()
+    }
+
     private fun audioPermissionName(): String =
         if (Build.VERSION.SDK_INT >= 33) {
             android.Manifest.permission.READ_MEDIA_AUDIO
@@ -147,48 +225,149 @@ class MainActivity : AudioServiceActivity() {
         Thread {
             val items = ArrayList<Map<String, Any>>()
             try {
-                val projection = arrayOf(
+                val baseProjection = arrayOf(
                     MediaStore.Audio.Media._ID,
                     MediaStore.Audio.Media.TITLE,
                     MediaStore.Audio.Media.ARTIST,
                     MediaStore.Audio.Media.ALBUM,
                     MediaStore.Audio.Media.DURATION,
+                    MediaStore.Audio.Media.DATA,
+                    MediaStore.Audio.Media.DISPLAY_NAME,
+                    MediaStore.Audio.Media.SIZE,
+                    MediaStore.Audio.Media.MIME_TYPE,
+                    MediaStore.Audio.Media.GENRE,
+                    MediaStore.Audio.Media.TRACK,
+                    MediaStore.Audio.Media.YEAR,
+                    MediaStore.Audio.Media.COMPOSER,
+                    MediaStore.Audio.Media.DATE_ADDED,
+                    MediaStore.Audio.Media.DATE_MODIFIED,
+                )
+                val optionalProjection = arrayOf(
+                    "album_artist",
+                    "disc_number",
+                    "num_tracks",
                 )
                 val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
                 val sort = "${MediaStore.Audio.Media.DATE_ADDED} DESC"
-                contentResolver.query(
-                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-                    projection,
-                    selection,
-                    null,
-                    sort,
-                )?.use { cursor ->
+                fun queryAudio(columns: Array<String>) =
+                    contentResolver.query(
+                        MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                        columns,
+                        selection,
+                        null,
+                        sort,
+                    )
+                val cursor = if (Build.VERSION.SDK_INT < 30) {
+                    queryAudio(baseProjection)
+                } else {
+                    val extended = baseProjection + optionalProjection
+                    val withIsrc = extended + "isrc"
+                    try {
+                        queryAudio(withIsrc)
+                    } catch (e: Exception) {
+                        log("warn", "MediaStore isrc column unavailable: ${e.message}")
+                        try {
+                            queryAudio(extended)
+                        } catch (e2: Exception) {
+                            log(
+                                "warn",
+                                "MediaStore extended columns unavailable: ${e2.message}",
+                            )
+                            queryAudio(baseProjection)
+                        }
+                    }
+                }
+                cursor?.use { cursor ->
                     val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
                     val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
                     val artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
                     val albumCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
                     val durCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+                    val dataCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
+                    val displayCol = cursor.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
+                    val sizeCol = cursor.getColumnIndex(MediaStore.Audio.Media.SIZE)
+                    val mimeCol = cursor.getColumnIndex(MediaStore.Audio.Media.MIME_TYPE)
+                    val genreCol = cursor.getColumnIndex(MediaStore.Audio.Media.GENRE)
+                    val trackCol = cursor.getColumnIndex(MediaStore.Audio.Media.TRACK)
+                    val yearCol = cursor.getColumnIndex(MediaStore.Audio.Media.YEAR)
+                    val composerCol = cursor.getColumnIndex(MediaStore.Audio.Media.COMPOSER)
+                    val dateAddedCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_ADDED)
+                    val dateModifiedCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_MODIFIED)
+                    val isrcCol = cursor.getColumnIndex("isrc")
+                    val albumArtistCol = cursor.getColumnIndex("album_artist")
+                    val discCol = cursor.getColumnIndex("disc_number")
+                    val numTracksCol = cursor.getColumnIndex("num_tracks")
+
+                    fun textAt(index: Int): String {
+                        if (index < 0) return ""
+                        val value = cursor.getString(index)?.trim() ?: ""
+                        return if (value == "<unknown>") "" else value
+                    }
+
+                    fun longAt(index: Int): Long {
+                        if (index < 0) return 0L
+                        return try {
+                            cursor.getLong(index)
+                        } catch (_: Exception) {
+                            0L
+                        }
+                    }
+
                     while (cursor.moveToNext()) {
                         val id = cursor.getLong(idCol)
                         val dur = cursor.getLong(durCol)
                         if (dur < 5000L) continue
-                        val rawTitle = cursor.getString(titleCol)?.trim() ?: ""
-                        val rawArtist = cursor.getString(artistCol)?.trim() ?: ""
-                        val rawAlbum = cursor.getString(albumCol)?.trim() ?: ""
+                        val rawTitle = textAt(titleCol)
+                        val rawArtist = textAt(artistCol)
+                        val rawAlbum = textAt(albumCol)
                         val contentUri = ContentUris.withAppendedId(
                             MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
                             id,
                         ).toString()
-                        items.add(
-                            mapOf(
-                                "id" to "local:$contentUri",
-                                "name" to if (rawTitle.isNotEmpty()) rawTitle else "Audio $id",
-                                "artists" to if (rawArtist == "<unknown>") "" else rawArtist,
-                                "album_name" to if (rawAlbum == "<unknown>") "" else rawAlbum,
-                                "duration_ms" to dur,
-                                "images" to "",
-                            ),
-                        )
+                        val filePath = textAt(dataCol)
+                        val fileName = textAt(displayCol)
+                        val trackValue = longAt(trackCol).toInt()
+                        val yearValue = longAt(yearCol).toInt()
+                        val item = HashMap<String, Any>()
+                        item["id"] = "local:$contentUri"
+                        item["name"] = if (rawTitle.isNotEmpty()) rawTitle else "Audio $id"
+                        item["artists"] = rawArtist
+                        item["album_name"] = rawAlbum
+                        item["duration_ms"] = dur
+                        item["images"] = ""
+                        item["source"] = "local"
+                        if (filePath.isNotEmpty()) item["file_path"] = filePath
+                        if (fileName.isNotEmpty()) item["display_name"] = fileName
+                        item["size_bytes"] = longAt(sizeCol)
+                        val mime = textAt(mimeCol)
+                        if (mime.isNotEmpty()) item["mime_type"] = mime
+                        val genre = textAt(genreCol)
+                        if (genre.isNotEmpty()) item["genre"] = genre
+                        val composer = textAt(composerCol)
+                        if (composer.isNotEmpty()) item["composer"] = composer
+                        val albumArtist = textAt(albumArtistCol)
+                        if (albumArtist.isNotEmpty()) item["album_artist"] = albumArtist
+                        val isrc = textAt(isrcCol)
+                        if (isrc.isNotEmpty()) item["isrc"] = isrc
+                        if (trackValue > 0) {
+                            item["track_number"] = trackValue % 1000
+                            val total = trackValue / 1000
+                            if (total > 0) item["total_tracks"] = total
+                        }
+                        val numTracks = longAt(numTracksCol).toInt()
+                        if (numTracks > 0 && !item.containsKey("total_tracks")) {
+                            item["total_tracks"] = numTracks
+                        }
+                        val disc = longAt(discCol).toInt()
+                        if (disc > 0) {
+                            item["disc_number"] = disc % 1000
+                            val totalDiscs = disc / 1000
+                            if (totalDiscs > 0) item["total_discs"] = totalDiscs
+                        }
+                        if (yearValue > 0) item["release_date"] = yearValue.toString()
+                        item["date_added_ms"] = longAt(dateAddedCol) * 1000L
+                        item["date_modified_ms"] = longAt(dateModifiedCol) * 1000L
+                        items.add(item)
                     }
                 }
             } catch (e: Exception) {
@@ -299,6 +478,30 @@ class MainActivity : AudioServiceActivity() {
                 startActivity(intent)
                 return
             } catch (_: Exception) {}
+        }
+    }
+
+    private fun shareImage(path: String, text: String): Boolean {
+        if (path.isEmpty()) return false
+        return try {
+            val sharedDir = File(cacheDir, "shared").canonicalFile
+            val file = File(path).canonicalFile
+            if (!file.exists() || !file.path.startsWith(sharedDir.path + File.separator)) {
+                log("warn", "shareImage rejected path: $path")
+                return false
+            }
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "image/png"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                if (text.isNotEmpty()) putExtra(Intent.EXTRA_TEXT, text)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(intent, if (text.isNotEmpty()) text else "Share"))
+            true
+        } catch (e: Exception) {
+            log("warn", "shareImage failed: ${e.message}")
+            false
         }
     }
 

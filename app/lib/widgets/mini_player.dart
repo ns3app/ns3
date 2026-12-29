@@ -68,9 +68,8 @@ class _MiniPlayerState extends State<MiniPlayer>
 
   void _onVerticalDragUpdate(DragUpdateDetails details) {
     if (details.delta.dy > 0) {
-      _collapse.value =
-          (_collapse.value + details.delta.dy / _collapseDistance)
-              .clamp(0.0, 1.0);
+      _collapse.value = (_collapse.value + details.delta.dy / _collapseDistance)
+          .clamp(0.0, 1.0);
     }
   }
 
@@ -217,8 +216,8 @@ class _MiniPlayerState extends State<MiniPlayer>
             // Fade completely before shrinking height, so content never
             // overlaps the navigation bar while collapsing.
             final opacity = 1 - (t / _fadePortion).clamp(0.0, 1.0);
-            final shrink = ((t - _fadePortion) / (1 - _fadePortion))
-                .clamp(0.0, 1.0);
+            final shrink =
+                ((t - _fadePortion) / (1 - _fadePortion)).clamp(0.0, 1.0);
             return ClipRect(
               child: SizedBox(
                 height: _fullHeight * (1 - shrink),

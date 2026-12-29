@@ -11,28 +11,54 @@ import '../widgets/cover_art.dart';
 import '../widgets/download_actions.dart';
 import '../widgets/playing_bars.dart';
 import '../widgets/track_menu.dart';
+import 'library_tools_screens.dart';
 
 /// Detail screen for a user-created local playlist.
-class PlaylistScreen extends StatelessWidget {
+class PlaylistScreen extends StatefulWidget {
   final String playlistId;
 
   const PlaylistScreen({super.key, required this.playlistId});
 
   @override
+  State<PlaylistScreen> createState() => _PlaylistScreenState();
+}
+
+class _PlaylistScreenState extends State<PlaylistScreen>
+    with CollapsingHeaderScroll {
+  @override
   Widget build(BuildContext context) {
+    final topPad = MediaQuery.viewPaddingOf(context).top;
     return ListenableBuilder(
       listenable: Listenable.merge([
         LibraryStore.instance,
         PlayerController.instance,
       ]),
       builder: (context, _) {
-        final playlist = LibraryStore.instance.playlistById(playlistId);
+        final playlist = LibraryStore.instance.playlistById(widget.playlistId);
         if (playlist == null) {
           return Scaffold(
-            appBar: AppBar(title: const Text('Playlist')),
-            body: const EmptyState(
-              icon: Icons.queue_music_rounded,
-              title: 'Playlist not found',
+            body: Stack(
+              children: [
+                Positioned.fill(
+                  child: Padding(
+                    padding: EdgeInsets.only(top: topPad + 120),
+                    child: const EmptyState(
+                      icon: Icons.queue_music_rounded,
+                      title: 'Playlist not found',
+                    ),
+                  ),
+                ),
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: BigHeader(
+                    title: 'Playlist',
+                    progress: headerProgress,
+                    leading: const BigHeaderBackButton(),
+                  ),
+                ),
+              ],
             ),
           );
         }
@@ -46,107 +72,43 @@ class PlaylistScreen extends StatelessWidget {
         final messenger = ScaffoldMessenger.maybeOf(context);
 
         return Scaffold(
-          appBar: AppBar(
-            title: Text(playlist.name, overflow: TextOverflow.ellipsis),
-            actions: [
-              PopupMenuButton<String>(
-                onSelected: (action) async {
-                  if (action == 'download_all') {
-                    await downloadTracksFromUi(
-                      context,
-                      tracks,
-                      label: playlist.name,
-                    );
-                  } else if (action == 'rename') {
-                    await showRenamePlaylistDialog(context, playlist);
-                  } else if (action == 'delete') {
-                    final confirm = await showDialog<bool>(
-                      context: context,
-                      builder: (dialogCtx) => AlertDialog(
-                        title: const Text('Delete playlist?'),
-                        content: Text(
-                          'Delete "${playlist.name}" from your library?',
-                        ),
-                        actions: [
-                          TextButton(
-                            onPressed: () => Navigator.pop(dialogCtx, false),
-                            child: const Text('Cancel'),
-                          ),
-                          FilledButton(
-                            onPressed: () => Navigator.pop(dialogCtx, true),
-                            child: const Text('Delete'),
-                          ),
-                        ],
-                      ),
-                    );
-                    if (confirm == true) {
-                      await LibraryStore.instance.deletePlaylist(playlist.id);
-                      if (context.mounted) Navigator.of(context).pop();
-                    }
-                  }
-                },
-                itemBuilder: (_) => [
-                  if (tracks.any((track) => !track.id.startsWith('local:')))
-                    const PopupMenuItem(
-                      value: 'download_all',
-                      child: Row(
-                        children: [
-                          Icon(Icons.download_rounded, size: 20),
-                          SizedBox(width: 12),
-                          Text('Download all'),
-                        ],
+          body: NotificationListener<ScrollNotification>(
+            onNotification: onHeaderScroll,
+            child: Stack(
+              children: [
+                if (cover.isNotEmpty)
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    height: topPad + 400,
+                    child: ClipRect(
+                      child: RepaintBoundary(
+                        child: ArtworkBackdrop(url: cover, blur: 52),
                       ),
                     ),
-                  const PopupMenuItem(
-                    value: 'rename',
-                    child: Row(
-                      children: [
-                        Icon(Icons.edit_rounded, size: 20),
-                        SizedBox(width: 12),
-                        Text('Rename'),
-                      ],
-                    ),
                   ),
-                  const PopupMenuItem(
-                    value: 'delete',
-                    child: Row(
-                      children: [
-                        Icon(Icons.delete_outline_rounded, size: 20),
-                        SizedBox(width: 12),
-                        Text('Delete'),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-          body: Stack(
-            children: [
-              if (cover.isNotEmpty)
-                Positioned(
-                  top: 0,
-                  left: 0,
-                  right: 0,
-                  height: 280,
-                  child: ClipRect(
-                    child: RepaintBoundary(
-                      child: ArtworkBackdrop(url: cover, blur: 52),
-                    ),
-                  ),
-                ),
-              if (tracks.isEmpty)
-                const EmptyState(
-                  icon: Icons.music_note_rounded,
-                  title: 'No songs in this playlist',
-                  subtitle:
-                      'Use any song\'s 3-dot menu and choose "Add to playlist"',
-                )
-              else
-                ReorderableListView.builder(
-                  padding: EdgeInsets.only(
-                    bottom: MediaQuery.paddingOf(context).bottom + 32,
-                  ),
+                Positioned.fill(
+                  child: tracks.isEmpty
+                      ? Padding(
+                          padding: EdgeInsets.only(top: topPad + 120),
+                          child: const EmptyState(
+                            icon: Icons.music_note_rounded,
+                            title: 'No songs in this playlist',
+                            subtitle:
+                                'Use any song\'s 3-dot menu and choose "Add to playlist"',
+                          ),
+                        )
+                      : ReorderableListView.builder(
+                          physics: const AlwaysScrollableScrollPhysics(
+                            parent: BouncingScrollPhysics(),
+                          ),
+                          padding: EdgeInsets.fromLTRB(
+                            0,
+                            topPad + 128,
+                            0,
+                            MediaQuery.paddingOf(context).bottom + 32,
+                          ),
                   onReorder: (oldIndex, newIndex) => LibraryStore.instance
                       .reorderPlaylistTrack(playlist.id, oldIndex, newIndex),
                   buildDefaultDragHandles: false,
@@ -265,15 +227,16 @@ class PlaylistScreen extends StatelessWidget {
                             ),
                           );
                       },
-                      child: ListTile(
-                        contentPadding: const EdgeInsets.only(
-                          left: 16,
-                          right: 4,
-                        ),
-                        tileColor: isCurrent
+                      child: Material(
+                        color: isCurrent
                             ? scheme.secondaryContainer.withValues(alpha: 0.45)
-                            : null,
-                        leading: CoverArt(
+                            : Colors.transparent,
+                        child: ListTile(
+                          contentPadding: const EdgeInsets.only(
+                            left: 16,
+                            right: 4,
+                          ),
+                          leading: CoverArt(
                           url: track.images,
                           size: 48,
                           radius: 12,
@@ -331,10 +294,111 @@ class PlaylistScreen extends StatelessWidget {
                           contextLabel: 'Playlist • ${playlist.name}',
                         ),
                       ),
+                      ),
                     );
                   },
                 ),
-            ],
+                ),
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: BigHeader(
+                    title: playlist.name,
+                    progress: headerProgress,
+                    leading: const BigHeaderBackButton(),
+                    collapsedTrailingReserve: 52.0,
+                    trailing: PopupMenuButton<String>(
+                      onSelected: (action) async {
+                        if (action == 'download_all') {
+                          await downloadTracksFromUi(
+                            context,
+                            tracks,
+                            label: playlist.name,
+                          );
+                        } else if (action == 'export') {
+                          await exportPlaylistFromUi(context, playlist);
+                        } else if (action == 'rename') {
+                          await showRenamePlaylistDialog(context, playlist);
+                        } else if (action == 'delete') {
+                          final confirm = await showDialog<bool>(
+                            context: context,
+                            builder: (dialogCtx) => AlertDialog(
+                              title: const Text('Delete playlist?'),
+                              content: Text(
+                                'Delete "${playlist.name}" from your library?',
+                              ),
+                              actions: [
+                                TextButton(
+                                  onPressed: () =>
+                                      Navigator.pop(dialogCtx, false),
+                                  child: const Text('Cancel'),
+                                ),
+                                FilledButton(
+                                  onPressed: () =>
+                                      Navigator.pop(dialogCtx, true),
+                                  child: const Text('Delete'),
+                                ),
+                              ],
+                            ),
+                          );
+                          if (confirm == true) {
+                            await LibraryStore.instance
+                                .deletePlaylist(playlist.id);
+                            if (context.mounted) Navigator.of(context).pop();
+                          }
+                        }
+                      },
+                      itemBuilder: (_) => [
+                        if (tracks.any(
+                          (track) => !track.id.startsWith('local:'),
+                        ))
+                          const PopupMenuItem(
+                            value: 'download_all',
+                            child: Row(
+                              children: [
+                                Icon(Icons.download_rounded, size: 20),
+                                SizedBox(width: 12),
+                                Text('Download all'),
+                              ],
+                            ),
+                          ),
+                        const PopupMenuItem(
+                          value: 'export',
+                          child: Row(
+                            children: [
+                              Icon(Icons.ios_share_rounded, size: 20),
+                              SizedBox(width: 12),
+                              Text('Export playlist'),
+                            ],
+                          ),
+                        ),
+                        const PopupMenuItem(
+                          value: 'rename',
+                          child: Row(
+                            children: [
+                              Icon(Icons.edit_rounded, size: 20),
+                              SizedBox(width: 12),
+                              Text('Rename'),
+                            ],
+                          ),
+                        ),
+                        const PopupMenuItem(
+                          value: 'delete',
+                          child: Row(
+                            children: [
+                              Icon(Icons.delete_outline_rounded, size: 20),
+                              SizedBox(width: 12),
+                              Text('Delete'),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         );
       },

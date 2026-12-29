@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../backend.dart';
 import '../models.dart';
 import '../play.dart';
+import '../routes/card_zoom_route.dart';
 import '../services/player_controller.dart';
 import '../widgets/common.dart';
 import '../widgets/cover_art.dart';
@@ -218,17 +219,18 @@ class _ArtistScreenState extends State<ArtistScreen> {
                     return Column(
                       children: [
                         for (var i = 0; i < count; i++)
-                          ListTile(
-                            contentPadding: const EdgeInsets.only(
-                              left: 24,
-                              right: 8,
-                            ),
-                            tileColor: playingId == artist.topSongs[i].id
+                          Material(
+                            color: playingId == artist.topSongs[i].id
                                 ? scheme.secondaryContainer.withValues(
                                     alpha: 0.45,
                                   )
-                                : null,
-                            leading: CoverArt(
+                                : Colors.transparent,
+                            child: ListTile(
+                              contentPadding: const EdgeInsets.only(
+                                left: 24,
+                                right: 8,
+                              ),
+                              leading: CoverArt(
                               url: artist.topSongs[i].images,
                               size: 46,
                               radius: 10,
@@ -281,6 +283,7 @@ class _ArtistScreenState extends State<ArtistScreen> {
                               contextLabel: 'Top songs • ${artist.name}',
                             ),
                           ),
+                          ),
                       ],
                     );
                   },
@@ -325,19 +328,18 @@ class _ArtistScreenState extends State<ArtistScreen> {
                         return _AlbumCard(
                           album: album,
                           coverSize: coverSize,
-                          onTap: () => Navigator.of(context).push(
-                            MaterialPageRoute(
-                              builder: (_) => CollectionScreen(
-                                backend: widget.backend,
-                                kind: 'album',
-                                id: album.id,
-                                title: album.name,
-                                source: album.source.isNotEmpty
-                                    ? album.source
-                                    : (artist.source.isNotEmpty
-                                        ? artist.source
-                                        : widget.source),
-                              ),
+                          onTap: () => pushCardPage<void>(
+                            context,
+                            (_) => CollectionScreen(
+                              backend: widget.backend,
+                              kind: 'album',
+                              id: album.id,
+                              title: album.name,
+                              source: album.source.isNotEmpty
+                                  ? album.source
+                                  : (artist.source.isNotEmpty
+                                      ? artist.source
+                                      : widget.source),
                             ),
                           ),
                         );
@@ -377,38 +379,41 @@ class _AlbumCard extends StatelessWidget {
     if (album.releaseDate.isNotEmpty) parts.add(album.releaseDate);
     final subtitle = parts.isEmpty ? 'Album' : parts.join(' • ');
 
-    return InkWell(
-      borderRadius: BorderRadius.circular(20),
-      onTap: onTap,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          CoverArt(
-            url: album.coverUrl,
-            size: coverSize,
-            radius: 18,
-            elevated: true,
-            fallback: Icons.album_rounded,
-          ),
-          const SizedBox(height: 10),
-          Text(
-            album.name,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: theme.textTheme.titleSmall?.copyWith(
-              fontWeight: FontWeight.w700,
+    return CardZoomSource(
+      radius: 18,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(20),
+        onTap: onTap,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            CoverArt(
+              url: album.coverUrl,
+              size: coverSize,
+              radius: 18,
+              elevated: true,
+              fallback: Icons.album_rounded,
             ),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            subtitle,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: scheme.onSurfaceVariant,
+            const SizedBox(height: 10),
+            Text(
+              album.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
             ),
-          ),
-        ],
+            const SizedBox(height: 2),
+            Text(
+              subtitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

@@ -5,16 +5,19 @@ import '../models.dart';
 import '../services/artwork_cache.dart';
 import '../services/downloads_manager.dart';
 import '../services/library_store.dart';
+import '../services/local_library_service.dart';
 import '../services/lyrics_service.dart';
 import '../services/metadata_service.dart';
 import '../services/player_controller.dart';
 import '../services/song_cache.dart';
+import '../screens/library_tools_screens.dart';
 import 'cover_art.dart';
 import 'download_actions.dart';
+import 'frosted_popup.dart';
 
 /// Opens a rich metadata & diagnostics sheet for [track].
 Future<void> showSongDetailsSheet(BuildContext context, Track track) {
-  return showModalBottomSheet<void>(
+  return showFrostedPopup<void>(
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
@@ -395,8 +398,9 @@ class _SongDetailsSheetState extends State<_SongDetailsSheet> {
                         : 'Basic metadata only'),
               ),
               if (track.metadataSources.isNotEmpty)
-                for (final entry in (track.metadataSources.entries.toList()
-                  ..sort((a, b) => a.key.compareTo(b.key))))
+                for (final entry
+                    in (track.metadataSources.entries.toList()
+                      ..sort((a, b) => a.key.compareTo(b.key))))
                   _DetailRow(
                     'Source · ${_metadataSourceLabel(entry.key)}',
                     entry.value,
@@ -563,6 +567,31 @@ class _SongDetailsSheetState extends State<_SongDetailsSheet> {
                   onPressed: () => handleTrackDownloadAction(context, track),
                   icon: Icon(downloadActionIcon(downloadEntry), size: 18),
                   label: Text(downloadActionLabel(downloadEntry)),
+                ),
+              if (track.id.startsWith('local:'))
+                FilledButton.tonalIcon(
+                  onPressed: () async {
+                    final service = LocalLibraryService.instance;
+                    await service.init();
+                    LocalAudioFile? file;
+                    for (final entry in service.files) {
+                      if (entry.track.id == track.id) {
+                        file = entry;
+                        break;
+                      }
+                    }
+                    file ??= LocalAudioFile(
+                      track: track,
+                      filePath: track.filePath,
+                    );
+                    if (!context.mounted) return;
+                    final updated = await showLocalRetagScreen(context, file);
+                    if (updated != null && mounted) {
+                      setState(() => _track = updated.track);
+                    }
+                  },
+                  icon: const Icon(Icons.edit_note_rounded, size: 18),
+                  label: const Text('Edit tags'),
                 ),
               if (isCurrent)
                 FilledButton.tonalIcon(

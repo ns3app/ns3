@@ -3,7 +3,8 @@ import 'dart:math' as math;
 import 'package:flutter/widgets.dart';
 
 /// Tracks the exact `Rect` of the empty artwork slots in both `MiniPlayerScreen`
-/// and `NowPlayingScreen` relative to the `PlayerMorphHost` sheet container.
+/// and `NowPlayingScreen` relative to the root full-screen `PlayerMorphHost`
+/// container so both rects share viewport coordinates across the entire morph.
 ///
 /// Provides deterministic fallback rects before the first layout pass completes
 /// so frame 1 never crashes or visibly jumps.
@@ -14,8 +15,17 @@ class ArtworkRectTracker {
   /// Attached to the empty artwork slot inside `NowPlayingScreen`.
   final GlobalKey fullArtworkKey = GlobalKey(debugLabel: 'fullArtworkSlot');
 
-  /// Attached to the morphing sheet container inside `PlayerMorphHost`.
+  /// Attached to the full-screen root `Stack` inside `PlayerMorphHost`.
   final GlobalKey hostKey = GlobalKey(debugLabel: 'playerMorphHost');
+
+  /// Optional guard preventing `_measuredMini` updates while the mini pill is
+  /// translated/hidden (e.g. during swipe-down dismiss or while expanded).
+  bool Function()? canMeasureMini;
+
+  /// Optional guard preventing `_measuredFull` updates while `NowPlayingScreen`
+  /// is translated, hidden, or animating (e.g. collapsed/mid-open lift), which
+  /// would otherwise poison the target artwork rect with the slide offset.
+  bool Function()? canMeasureFull;
 
   /// Increments only when a measured `Rect` changes meaningfully (`> 0.5 px`),
   /// letting `AnimatedBuilder` stay in sync without calling `setState`.
@@ -43,6 +53,12 @@ class ArtworkRectTracker {
     _lastScreenSize = screenSize;
     _lastPadding = padding;
     _lastOrientation = orientation;
+    if (changed) {
+      // Viewport geometry changed, so discard any stale collapsed mini rect
+      // until the sheet rests at t == 0 again; callers supply a live fallback.
+      _measuredMini = null;
+      _measuredFull = null;
+    }
     if (changed || _measuredMini == null || _measuredFull == null) {
       scheduleMeasure();
     }
@@ -65,8 +81,12 @@ class ArtworkRectTracker {
     final hostBox = _renderBoxFor(hostKey);
     if (hostBox == null) return;
 
-    final nextMini = _rectRelativeTo(miniArtworkKey, hostBox);
-    final nextFull = _rectRelativeTo(fullArtworkKey, hostBox);
+    final nextMini = (canMeasureMini?.call() ?? true)
+        ? _rectRelativeTo(miniArtworkKey, hostBox)
+        : null;
+    final nextFull = (canMeasureFull?.call() ?? true)
+        ? _rectRelativeTo(fullArtworkKey, hostBox)
+        : null;
 
     var changed = false;
     if (nextMini != null && !_roughlyEqual(_measuredMini, nextMini)) {
@@ -82,12 +102,24 @@ class ArtworkRectTracker {
     }
   }
 
-  /// Returns the mini artwork slot rect relative to [hostKey], or the
-  /// deterministic frame-1 fallback (`Rect.fromLTWH(10, 8, 44, 44)`).
-  Rect miniRect({required Size screenSize, required EdgeInsets padding}) {
+  /// Returns the mini artwork slot rect relative to [hostKey], or [fallback]
+  /// (falling back to bottom-left above the safe area if omitted).
+  Rect miniRect({
+    required Size screenSize,
+    required EdgeInsets padding,
+    Rect? fallback,
+  }) {
     final rect = _measuredMini;
     if (rect != null && rect.width > 0 && rect.height > 0) return rect;
-    return const Rect.fromLTWH(10, 8, 44, 44);
+    if (fallback != null && fallback.width > 0 && fallback.height > 0) {
+      return fallback;
+    }
+    return Rect.fromLTWH(
+      19.0,
+      math.max(0.0, screenSize.height - padding.bottom - 121.0),
+      50.0,
+      50.0,
+    );
   }
 
   /// Returns the full artwork slot rect relative to [hostKey], or a
@@ -138,6 +170,8 @@ class ArtworkRectTracker {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    canMeasureMini = null;
+    canMeasureFull = null;
     revision.dispose();
   }
 }

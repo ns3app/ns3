@@ -12,7 +12,7 @@ use std::{
 use ns3_core::{
     ns3_free_string, ns3_pkg_inspect, ns3_pkg_install, ns3_pkg_list, ns3_pkg_set_enabled,
     ns3_pkg_uninstall, ns3_registry_cached, ns3_registry_fetch, ns3_registry_install,
-    ns3_settings_read, ns3_settings_write,
+    ns3_settings_read, ns3_settings_write, ns3_tag_read_audio, ns3_tag_write_audio,
 };
 use serde_json::{Value, json};
 use zip::write::SimpleFileOptions;
@@ -486,6 +486,154 @@ fn registry_install_by_id_unknown_and_signed_trust_envelopes_work() {
     );
     server.join().unwrap();
     assert!(!signed_dir.join("packages/pkg-by-id.ns3ext").exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tag_write_ffi_updates_audio_and_returns_error_envelope() {
+    let dir = temp_dir("tagging");
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/assets/full_test.mp3");
+    let target = dir.join("tagged.mp3");
+    fs::copy(&source, &target).unwrap();
+
+    let result = call_ffi(
+        ns3_tag_write_audio,
+        json!({
+            "path": target,
+            "track": {
+                "name": "FFI Tagged Song",
+                "artists": "FFI Artist",
+                "album_name": "FFI Album",
+                "album_artist": "FFI Album Artist",
+                "track_number": 2,
+                "total_tracks": 10,
+                "disc_number": 1,
+                "release_date": "2024-05-10",
+                "genre": "Pop",
+                "label": "FFI Label",
+                "composer": "FFI Composer",
+                "copyright": "© 2024 FFI",
+                "comment": "Tagged over FFI",
+                "isrc": "USRC12345678",
+                "explicit": true
+            },
+            "coverBase64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z9ZkAAAAASUVORK5CYII=",
+            "coverMime": "image/png",
+            "lyrics": "[00:01.00]<00:01.00>Hello <00:02.00>world"
+        }),
+    );
+    assert_eq!(result["ok"], true, "tag write failed: {result}");
+    assert_eq!(result["data"]["format"], "mp3");
+    assert_eq!(result["data"]["tagType"], "id3v2");
+    assert_eq!(result["data"]["hasCover"], true);
+    assert_eq!(result["data"]["hasLyrics"], true);
+    let fields = result["data"]["fields"].as_array().unwrap();
+    assert!(fields.iter().any(|value| value == "title"));
+    assert!(fields.iter().any(|value| value == "lyrics"));
+    assert!(fields.iter().any(|value| value == "cover"));
+    assert!(result["data"]["bytes"].as_u64().unwrap() > 0);
+    assert_eq!(
+        result["data"]["path"].as_str().unwrap(),
+        target.to_string_lossy()
+    );
+
+    // No sibling staging files are left behind.
+    let leftovers: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| name.contains("ns3tag-"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+    // The tagged file stays a valid MP3 container for subsequent writes.
+    let verify = call_ffi(
+        ns3_tag_write_audio,
+        json!({
+            "path": target,
+            "track": { "name": "FFI Tagged Song", "artists": "FFI Artist" }
+        }),
+    );
+    assert_eq!(verify["ok"], true, "verification write failed: {verify}");
+    assert!(target.exists());
+
+    // Missing required arguments produce a clean error envelope.
+    let missing = call_ffi(
+        ns3_tag_write_audio,
+        json!({ "track": { "name": "No Path" } }),
+    );
+    assert_eq!(missing["ok"], false);
+    assert!(
+        missing["error"].as_str().unwrap().contains("`path`"),
+        "unexpected error: {missing}"
+    );
+
+    // A nonexistent audio path errors without creating the file.
+    let absent_path = dir.join("absent.mp3");
+    let absent = call_ffi(
+        ns3_tag_write_audio,
+        json!({
+            "path": absent_path,
+            "track": { "name": "Missing" }
+        }),
+    );
+    assert_eq!(absent["ok"], false);
+    assert!(
+        absent["error"].as_str().unwrap().contains("unavailable"),
+        "unexpected error: {absent}"
+    );
+    assert!(!absent_path.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tag_read_ffi_returns_metadata_and_error_envelopes() {
+    let dir = temp_dir("tag-read");
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/assets/full_test.flac");
+    let target = dir.join("read.flac");
+    fs::copy(&source, &target).unwrap();
+
+    let write = call_ffi(
+        ns3_tag_write_audio,
+        json!({
+            "path": target,
+            "track": {
+                "name": "Readable Song",
+                "artists": "Readable Artist",
+                "album_name": "Readable Album",
+                "genre": "Jazz",
+                "isrc": "USRC99887766",
+                "explicit": false
+            },
+            "coverBase64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z9ZkAAAAASUVORK5CYII=",
+            "lyrics": "[00:01.00] Read me"
+        }),
+    );
+    assert_eq!(write["ok"], true, "write failed: {write}");
+
+    let read = call_ffi(ns3_tag_read_audio, json!({ "path": target }));
+    assert_eq!(read["ok"], true, "read failed: {read}");
+    let data = &read["data"];
+    assert_eq!(data["format"], "flac");
+    assert_eq!(data["title"], "Readable Song");
+    assert_eq!(data["artist"], "Readable Artist");
+    assert_eq!(data["album"], "Readable Album");
+    assert_eq!(data["genre"], "Jazz");
+    assert_eq!(data["isrc"], "USRC99887766");
+    assert_eq!(data["hasCover"], true);
+    assert_eq!(data["hasLyrics"], true);
+    assert!(!data["coverBase64"].as_str().unwrap().is_empty());
+    assert!(data["durationMs"].as_u64().unwrap() > 0);
+
+    let missing_arg = call_ffi(ns3_tag_read_audio, json!({}));
+    assert_eq!(missing_arg["ok"], false);
+    assert!(missing_arg["error"].as_str().unwrap().contains("path"));
+
+    let absent = call_ffi(ns3_tag_read_audio, json!({ "path": dir.join("nope.flac") }));
+    assert_eq!(absent["ok"], false);
+    assert!(absent["error"].as_str().unwrap().contains("unavailable"));
 
     let _ = fs::remove_dir_all(&dir);
 }

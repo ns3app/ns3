@@ -16,6 +16,21 @@ class ProviderCallResult {
   });
 }
 
+/// Snapshot of one open provider circuit breaker for health diagnostics.
+class ProviderCircuitInfo {
+  final String capability;
+  final String provider;
+  final int consecutiveFailures;
+  final Duration remaining;
+
+  const ProviderCircuitInfo({
+    required this.capability,
+    required this.provider,
+    this.consecutiveFailures = 0,
+    this.remaining = Duration.zero,
+  });
+}
+
 class _CircuitBreaker {
   int consecutiveFailures = 0;
   DateTime? openUntil;
@@ -150,6 +165,34 @@ class ProviderRouter {
 
   bool isCircuitOpen(String capability, String provider) =>
       _breakers[_breakerKey(capability, provider)]?.isOpen(_clock()) ?? false;
+
+  /// Currently open breakers across all capabilities/providers.
+  List<ProviderCircuitInfo> openCircuits() {
+    final now = _clock();
+    final result = <ProviderCircuitInfo>[];
+    for (final entry in _breakers.entries) {
+      final breaker = entry.value;
+      if (!breaker.isOpen(now)) continue;
+      final separator = entry.key.indexOf('|');
+      if (separator <= 0) continue;
+      result.add(
+        ProviderCircuitInfo(
+          capability: entry.key.substring(0, separator),
+          provider: entry.key.substring(separator + 1),
+          consecutiveFailures: breaker.consecutiveFailures,
+          remaining: breaker.remaining(now),
+        ),
+      );
+    }
+    result.sort((a, b) {
+      final cmp = a.provider.compareTo(b.provider);
+      return cmp != 0 ? cmp : a.capability.compareTo(b.capability);
+    });
+    return result;
+  }
+
+  int unsupportedMethodCountFor(String provider) =>
+      _unsupportedMethods.where((key) => key.startsWith('$provider|')).length;
 
   /// Calls [method] on the first healthy provider that resolves it.
   ///

@@ -12,10 +12,10 @@ class PlayerSheetController {
     Duration duration = const Duration(milliseconds: 320),
     double initialValue = 0.0,
   }) : _controller = AnimationController(
-         vsync: vsync,
-         duration: duration,
-         value: initialValue.clamp(0.0, 1.0),
-       ) {
+          vsync: vsync,
+          duration: duration,
+          value: initialValue.clamp(0.0, 1.0),
+        ) {
     _controller.addListener(_syncFlags);
     _syncFlags();
     activeInstance = this;
@@ -33,12 +33,12 @@ class PlayerSheetController {
     return true;
   }
 
-  // Velvety critically damped spring (~290ms Apple Music / Oto Music settle,
-  // zero overshoot wobble) carrying capped finger release velocity.
+  // Smooth critically damped spring (~420ms settle, zero overshoot wobble)
+  // so the right-side artwork arc reads clearly before controls appear.
   static const SpringDescription _settleSpring = SpringDescription(
     mass: 1.0,
-    stiffness: 300.0,
-    damping: 34.7,
+    stiffness: 195.0,
+    damping: 28.0,
   );
   static const Tolerance _springTolerance = Tolerance(
     distance: 0.001,

@@ -57,7 +57,8 @@ class _LyricsSheetHostState extends State<_LyricsSheetHost>
     if (widget.track.images.isNotEmpty) {
       ArtworkPaletteExtractor.instance.extract(widget.track.images).then((p) {
         if (!mounted || p.sameAs(_toPalette)) return;
-        _fromPalette = ArtworkPalette.lerp(_fromPalette, _toPalette, _palCtrl.value);
+        _fromPalette =
+            ArtworkPalette.lerp(_fromPalette, _toPalette, _palCtrl.value);
         _toPalette = p;
         setState(() => _palette = p);
         _palCtrl.forward(from: 0.0);

@@ -45,7 +45,7 @@ class PlayerMorphHost extends StatefulWidget {
     required this.miniPlayer,
     required this.nowPlaying,
     this.bottomNavigationBar,
-    this.miniHeight = 60.0,
+    this.miniHeight = 68.0,
     this.navBarHeight = 0.0,
     this.collapsedBottomGap = 6.0,
     this.collapsedHorizontalMargin = 10.0,
@@ -70,6 +70,7 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
     with SingleTickerProviderStateMixin {
   static const double _miniDismissDistance = 96.0;
   static const double _intentThreshold = 4.0;
+  static const double _expandedCollapseThreshold = 10.0;
 
   late final AnimationController _dismissCtrl = AnimationController(
     vsync: this,
@@ -91,10 +92,29 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
   @override
   void initState() {
     super.initState();
+    widget.rectTracker.canMeasureMini = _canMeasureMini;
+    widget.rectTracker.canMeasureFull = _canMeasureFull;
+    widget.controller.isExpandedNotifier.addListener(_onExpandedChanged);
     _dismissCtrl.addListener(_mirrorDismissToExternal);
     widget.miniDismissProgress?.addListener(_syncDismissFromExternal);
     final initial = widget.miniDismissProgress?.value ?? 0.0;
     if (initial > 0.0) _dismissCtrl.value = initial.clamp(0.0, 1.0);
+  }
+
+  bool _canMeasureMini() =>
+      widget.controller.value <= 0.01 &&
+      _dismissCtrl.value <= 0.001 &&
+      (widget.miniHorizontalOffset?.value ?? 0.0).abs() <= 0.5;
+
+  bool _canMeasureFull() =>
+      widget.controller.value >= 0.99 &&
+      (widget.fullHorizontalOffset?.value ?? 0.0).abs() <= 0.5 &&
+      (widget.sharedArtworkOpacity?.value ?? 1.0) >= 0.99;
+
+  void _onExpandedChanged() {
+    if (widget.controller.isExpandedNotifier.value) {
+      widget.rectTracker.scheduleMeasure();
+    }
   }
 
   Listenable _buildMerged() {
@@ -110,7 +130,8 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
 
   void _mirrorDismissToExternal() {
     final ext = widget.miniDismissProgress;
-    if (ext is ValueNotifier<double> && (ext.value - _dismissCtrl.value).abs() > 0.0005) {
+    if (ext is ValueNotifier<double> &&
+        (ext.value - _dismissCtrl.value).abs() > 0.0005) {
       ext.value = _dismissCtrl.value;
     }
   }
@@ -135,6 +156,20 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
       oldWidget.miniDismissProgress?.removeListener(_syncDismissFromExternal);
       widget.miniDismissProgress?.addListener(_syncDismissFromExternal);
     }
+    if (oldWidget.rectTracker != widget.rectTracker) {
+      if (oldWidget.rectTracker.canMeasureMini == _canMeasureMini) {
+        oldWidget.rectTracker.canMeasureMini = null;
+      }
+      if (oldWidget.rectTracker.canMeasureFull == _canMeasureFull) {
+        oldWidget.rectTracker.canMeasureFull = null;
+      }
+      widget.rectTracker.canMeasureMini = _canMeasureMini;
+      widget.rectTracker.canMeasureFull = _canMeasureFull;
+    }
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.isExpandedNotifier.removeListener(_onExpandedChanged);
+      widget.controller.isExpandedNotifier.addListener(_onExpandedChanged);
+    }
     if (oldWidget.controller != widget.controller ||
         oldWidget.rectTracker != widget.rectTracker ||
         oldWidget.sharedArtworkOpacity != widget.sharedArtworkOpacity ||
@@ -147,6 +182,13 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
   @override
   void dispose() {
     _dismissToken++;
+    widget.controller.isExpandedNotifier.removeListener(_onExpandedChanged);
+    if (widget.rectTracker.canMeasureMini == _canMeasureMini) {
+      widget.rectTracker.canMeasureMini = null;
+    }
+    if (widget.rectTracker.canMeasureFull == _canMeasureFull) {
+      widget.rectTracker.canMeasureFull = null;
+    }
     widget.miniDismissProgress?.removeListener(_syncDismissFromExternal);
     _dismissCtrl.removeListener(_mirrorDismissToExternal);
     _dismissCtrl.dispose();
@@ -195,9 +237,9 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
           _dismissingMini = true;
           _dismissCtrl.value =
               (_dragStartDismiss + totalDy / _miniDismissDistance).clamp(
-                0.0,
-                1.0,
-              );
+            0.0,
+            1.0,
+          );
           _pendingDy = 0.0;
           return;
         }
@@ -206,6 +248,25 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
         widget.controller.jumpTo(
           _dragStartT + (-totalDy / _activeTravelDistance),
         );
+        return;
+      }
+      // Require a small downward drag intent before pulling a fully-expanded
+      // Now Playing sheet off t=1.0 so slight thumb wobbles on transport
+      // buttons never bounce the sheet or clip the bottom mode icons.
+      if (widget.controller.isExpanded) {
+        if (totalDy <= 0.0) {
+          _verticalModeLocked = true;
+          _dismissingMini = false;
+          _pendingDy = 0.0;
+          return;
+        }
+        _pendingDy += dy;
+        if (totalDy < _expandedCollapseThreshold) return;
+        _verticalModeLocked = true;
+        _dismissingMini = false;
+        _pendingDy = 0.0;
+        _dragStartGlobalY = globalY;
+        _dragStartT = widget.controller.value;
         return;
       }
       _verticalModeLocked = true;
@@ -242,22 +303,22 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
     _dismissCommitInFlight = true;
     _dismissCtrl
         .animateTo(
-          1.0,
-          duration: Duration(milliseconds: ms),
-          curve: Curves.easeInCubic,
-        )
+      1.0,
+      duration: Duration(milliseconds: ms),
+      curve: Curves.easeInCubic,
+    )
         .then((_) {
-          if (!mounted || token != _dismissToken) return;
-          _dismissCommitInFlight = false;
-          widget.onMiniDismissed?.call();
-        }, onError: (_) {});
+      if (!mounted || token != _dismissToken) return;
+      _dismissCommitInFlight = false;
+      widget.onMiniDismissed?.call();
+    }, onError: (_) {});
   }
 
   void _animateDismissBack() {
     final ms = (220.0 * _dismissCtrl.value.clamp(0.25, 1.0)).round().clamp(
-      110,
-      220,
-    );
+          110,
+          220,
+        );
     _dismissCtrl.animateTo(
       0.0,
       duration: Duration(milliseconds: ms),
@@ -298,18 +359,6 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
       _animateDismissBack();
     }
     widget.controller.handleDragEnd(0.0);
-  }
-
-  /// Top radius morphs `18 -> 28` smoothly early (`[0.0, 0.25]`), holds `28`
-  /// mid-drag, then flattens `28 -> 0` over `[0.72, 1.0]`.
-  double _topCornerRadius(double t) {
-    if (t <= 0.25) {
-      final p = (t / 0.25).clamp(0.0, 1.0);
-      return ui.lerpDouble(18.0, 28.0, Curves.easeOut.transform(p))!;
-    }
-    if (t <= 0.72) return 28.0;
-    final p = ((t - 0.72) / 0.28).clamp(0.0, 1.0);
-    return ui.lerpDouble(28.0, 0.0, Curves.easeInOut.transform(p))!;
   }
 
   @override
@@ -363,92 +412,125 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
           final dismissContentAlpha =
               1.0 - PlayerSheetController.intervalOf(mt, 0.15, 0.90);
 
-          // Horizontal margin collapses 10dp -> 0dp smoothly over [0.0, 0.22].
-          final marginT = Curves.easeOut.transform(
-            PlayerSheetController.intervalOf(t, 0.0, 0.22),
+          // Apple Music two-stage morph over the FULL screen:
+          // 1) Over [0.0, 0.20], melt the floating mini pill frosted surface,
+          //    blur, shadow, and bottom nav bar completely transparent so only
+          //    the crisp floating artwork remains over the subtly dimmed app.
+          // 2) Over [0.18, 0.84], fade the full-screen Now Playing background
+          //    and controls in uniformly from top edge to bottom edge (zero
+          //    mid-screen clipping box leaving top/bottom parts exposed).
+          final miniOutT = Curves.easeOut.transform(
+            PlayerSheetController.intervalOf(t, 0.0, 0.20),
           );
-          final horizontalMargin =
-              ui.lerpDouble(widget.collapsedHorizontalMargin, 0.0, marginT)!;
+          final showMiniSurface = t < 0.22;
+          final miniAlpha = showMiniSurface
+              ? widget.miniSurfaceOpacity * (1.0 - miniOutT) * dismissTintAlpha
+              : 0.0;
+          final miniSigma = widget.miniBlurSigma * (1.0 - miniOutT);
+          final showBlur = showMiniSurface && miniSigma > 0.5 && mt < 0.92;
+          final showMiniPill = t < 0.24;
 
-          // Bottom corners flatten 18dp -> 0dp by t = 0.22; top goes 18 -> 28 -> 0.
-          final bottomCornerT = PlayerSheetController.intervalOf(t, 0.0, 0.22);
-          final topRadius = _topCornerRadius(t);
-          final bottomRadius = ui.lerpDouble(18.0, 0.0, bottomCornerT)!;
+          final scrimAlpha = 0.28 *
+              Curves.easeOut.transform(
+                PlayerSheetController.intervalOf(t, 0.0, 0.24),
+              );
 
-          final sheetBottom = ui.lerpDouble(collapsedBottom, 0.0, t)!;
-          final sheetHeight = math.max(
-            0.0,
-            ui.lerpDouble(collapsedHeight, screenH, t)!,
+          // 1:1 linear artwork interpolation in full-screen viewport space so
+          // the artwork glides cleanly from mini slot to hero slot while the
+          // full-screen Now Playing fades in uniformly underneath.
+          final miniTop = screenH - collapsedBottom - collapsedHeight;
+          final miniFallback = Rect.fromLTWH(
+            widget.collapsedHorizontalMargin + 9.0,
+            miniTop + 9.0,
+            50.0,
+            50.0,
           );
-
-          // At rest (t == 0.0), keep the exact frosted nav-bar match (sigma=18,
-          // 0.55 translucency). While dragging up, ramp opacity quickly to 1.0
-          // over [0.0, 0.14] so the live expanding BackdropFilter unmounts early
-          // (eliminating the mid-drag GPU stall on Android Impeller!).
-          final surfaceRamp = Curves.easeOutCubic.transform(
-            PlayerSheetController.intervalOf(t, 0.0, 0.14),
-          );
-          final midDragAlpha =
-              ui.lerpDouble(widget.miniSurfaceOpacity, 1.0, surfaceRamp)! *
-              dismissTintAlpha;
-          final showBlur =
-              widget.miniBlurSigma > 0.2 && t < 0.15 && mt < 0.92;
-
-          // Shift smoothly from the frosted surface tint into the rich artwork
-          // gradient so Light & Dark modes avoid a washed-out gray mid-drag.
-          final colorT = Curves.easeOutCubic.transform(
-            PlayerSheetController.intervalOf(t, 0.0, 0.42),
-          );
-          final gradTop = Color.lerp(
-            widget.miniSurfaceColor,
-            widget.gradientTopColor,
-            colorT,
-          )!.withValues(alpha: midDragAlpha);
-          final gradMid = Color.lerp(
-            widget.miniSurfaceColor,
-            widget.gradientMidColor,
-            colorT,
-          )!.withValues(alpha: midDragAlpha);
-          final gradBottom = Color.lerp(
-            widget.miniSurfaceColor,
-            widget.gradientBottomColor,
-            colorT,
-          )!.withValues(alpha: midDragAlpha);
-
-          final scrimAlpha = 0.46 * t;
-
-          // 1:1 linear artwork interpolation matches the finger-driven sheet
-          // height smoothly from mini slot to hero slot with zero ceiling slam.
           final miniRect = widget.rectTracker.miniRect(
             screenSize: screenSize,
             padding: padding,
+            fallback: miniFallback,
           );
           final fullRect = widget.rectTracker.fullRect(
             screenSize: screenSize,
             padding: padding,
           );
-          final rawArtRect = Rect.lerp(miniRect, fullRect, t)!;
-          final maxArtSide = math.max(
-            miniRect.width,
-            math.max(0.0, sheetHeight - 8.0),
+          // Artwork completes its curved right-side arc over [0.0, 0.74] and
+          // locks at fullRect before Now Playing controls begin fading in
+          // (and reverses cleanly: controls vanish first over [1.0, 0.74] so
+          // the descending artwork never overlaps title/artist text).
+          final artP = PlayerSheetController.intervalOf(t, 0.0, 0.74);
+          final artSizeT = Curves.easeInOutCubic.transform(
+            PlayerSheetController.intervalOf(artP, 0.0, 0.94),
           );
-          final artSide = math.min(rawArtRect.width, maxArtSide);
-          final maxArtTop = math.max(4.0, sheetHeight - artSide - 4.0);
-          final artTop = math.min(rawArtRect.top, maxArtTop);
-          final artLeft = rawArtRect.left + (rawArtRect.width - artSide) / 2.0;
+          final artXT = Curves.easeInOutCubic.transform(
+            PlayerSheetController.intervalOf(artP, 0.04, 1.0),
+          );
+          final artYT = Curves.easeInOutCubic.transform(
+            PlayerSheetController.intervalOf(artP, 0.0, 0.96),
+          );
+          final arcPhase = Curves.easeInOut.transform(artP);
+          final arc = math.sin(arcPhase * math.pi);
+
+          final artW = ui.lerpDouble(miniRect.width, fullRect.width, artSizeT)!;
+          final artH = ui.lerpDouble(miniRect.height, fullRect.height, artSizeT)!;
+          final baseCx = ui.lerpDouble(
+            miniRect.center.dx,
+            fullRect.center.dx,
+            artXT,
+          )!;
+          final baseCy = ui.lerpDouble(
+            miniRect.center.dy,
+            fullRect.center.dy,
+            artYT,
+          )!;
+          // Swing gracefully out through the right side (mirroring the curved
+          // Lyrics/Queue arc morph) while guaranteeing the card stays safely
+          // inside the viewport right edge at every frame.
+          final desiredSwing = math.min(screenW * 0.34, 136.0);
+          final roomRight = math.max(
+            0.0,
+            (screenW - 18.0) - (baseCx + artW * 0.5),
+          );
+          final swingRight = arc * math.min(desiredSwing, roomRight);
+          final baseArtRect = Rect.fromCenter(
+            center: Offset(baseCx + swingRight, baseCy),
+            width: artW,
+            height: artH,
+          );
+          final tiltAngle = 0.055 * arc;
           final artDx = t <= 0.02
               ? (widget.miniHorizontalOffset?.value ?? 0.0)
               : (widget.fullHorizontalOffset?.value ?? 0.0) * t;
-          final artRect = Rect.fromLTWH(artLeft + artDx, artTop, artSide, artSide);
-          final artRadius = ui.lerpDouble(10.0, 16.0, t)!;
-          final shadowT = Curves.easeOut.transform(t);
-          final modeArtAlpha = widget.sharedArtworkOpacity?.value ?? 1.0;
-          final artVisible =
-              dismissContentAlpha * ui.lerpDouble(1.0, modeArtAlpha, t)!;
+          var artRect = baseArtRect.shift(Offset(artDx, 0));
+          if (mt > 0.001) {
+            final pillCenterX = screenW / 2.0;
+            final pillCenterY = miniTop + collapsedHeight / 2.0;
+            artRect = Rect.fromLTWH(
+              pillCenterX + (artRect.left - pillCenterX) * dismissScale,
+              pillCenterY +
+                  (artRect.top - pillCenterY) * dismissScale +
+                  dismissTranslateY,
+              artRect.width * dismissScale,
+              artRect.height * dismissScale,
+            );
+          }
 
-          // Slide bottom nav bar smoothly off-screen with NO Opacity saveLayer
-          // wrapping its BackdropFilter (eliminates the first-swipe-up stall!).
-          final navSlideY = widget.navBarHeight * t;
+          final modeArtAlpha = widget.sharedArtworkOpacity?.value ?? 1.0;
+          // When Queue or Lyrics mode is active (modeArtAlpha near 0), keep the
+          // hero artwork hidden until Now Playing content has faded out so it
+          // never ghosts through the Queue/Lyrics list while collapsing.
+          final collapseArtReveal = modeArtAlpha < 0.99
+              ? (t <= 0.30
+                  ? Curves.easeOut.transform((1.0 - (t / 0.30)).clamp(0.0, 1.0))
+                  : 0.0)
+              : 1.0;
+          final effectiveArtAlpha =
+              math.max(modeArtAlpha, collapseArtReveal).clamp(0.0, 1.0);
+          final artVisible = dismissContentAlpha * effectiveArtAlpha;
+
+          // Bottom nav fades completely transparent in-place inside app_shell
+          // (without wrapping its BackdropFilter in an Opacity saveLayer), then
+          // hides once fully faded at t >= 0.24.
           final navBarNode = cachedNavBar != null && widget.navBarHeight > 0.0
               ? Positioned(
                   key: const ValueKey('morph-nav'),
@@ -458,179 +540,128 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
                   child: IgnorePointer(
                     ignoring: t > 0.05,
                     child: Visibility(
-                      visible: t < 0.98,
+                      visible: t < 0.24,
                       maintainSize: true,
                       maintainAnimation: true,
                       maintainState: true,
-                      child: Transform.translate(
-                        offset: Offset(0, navSlideY),
-                        child: cachedNavBar,
-                      ),
+                      child: cachedNavBar,
                     ),
                   ),
                 )
               : const SizedBox.shrink(key: ValueKey('morph-nav'));
 
-          final sheetNode = Positioned(
-            key: const ValueKey('morph-sheet'),
-            left: horizontalMargin,
-            right: horizontalMargin,
-            bottom: sheetBottom,
-            height: sheetHeight,
-            child: Transform.translate(
-              offset: Offset(0, dismissTranslateY),
-              child: Transform.scale(
-                scale: dismissScale,
-                alignment: Alignment.center,
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  dragStartBehavior: DragStartBehavior.down,
-                  onVerticalDragStart: _onDragStart,
-                  onVerticalDragUpdate: _onDragUpdate,
-                  onVerticalDragEnd: _onDragEnd,
-                  onVerticalDragCancel: _onDragCancel,
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.vertical(
-                        top: Radius.circular(topRadius),
-                        bottom: Radius.circular(bottomRadius),
-                      ),
-                      // Keep the outer pill shadow at rest only — resizing a
-                      // BlurStyle.outer MaskFilter every frame stalls Impeller.
-                      boxShadow: t < 0.015 && dismissTintAlpha > 0.05
-                          ? [
-                              BoxShadow(
-                                color: Colors.black.withValues(
-                                  alpha: 0.22 * dismissTintAlpha,
-                                ),
-                                blurRadius: 16,
-                                blurStyle: BlurStyle.outer,
-                              ),
-                            ]
-                          : null,
-                    ),
-                    child: ClipRRect(
-                      key: widget.rectTracker.hostKey,
-                      borderRadius: BorderRadius.vertical(
-                        top: Radius.circular(topRadius),
-                        bottom: Radius.circular(bottomRadius),
-                      ),
-                      clipBehavior: (topRadius > 0.01 || bottomRadius > 0.01)
-                          ? Clip.hardEdge
-                          : Clip.none,
-                      child: Stack(
-                        fit: StackFit.expand,
-                        children: [
-                          // Fixed keyed slots ensure toggling blur/artwork/scrim
-                          // NEVER shifts sibling Positioned elements or remounts
-                          // NowPlayingScreen / MiniPlayerScreen / SharedArtwork
-                          // mid-drag (which caused the 200-300ms freeze at t=0.15!).
-                          if (showBlur)
-                            Positioned.fill(
-                              key: const ValueKey('morph-blur'),
-                              child: BackdropFilter.grouped(
-                                filter: ui.ImageFilter.blur(
-                                  sigmaX: widget.miniBlurSigma,
-                                  sigmaY: widget.miniBlurSigma,
-                                ),
-                                child: const SizedBox.expand(),
-                              ),
-                            )
-                          else
-                            const SizedBox.shrink(key: ValueKey('morph-blur')),
+          // Full-screen Now Playing layer (never clipped to a growing mini box)
+          // so background and top-to-bottom controls emerge uniformly together.
+          final nowPlayingNode = Positioned.fill(
+            key: const ValueKey('morph-now-playing'),
+            child: IgnorePointer(
+              ignoring: t <= 0.05,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                dragStartBehavior: DragStartBehavior.down,
+                onVerticalDragStart: _onDragStart,
+                onVerticalDragUpdate: _onDragUpdate,
+                onVerticalDragEnd: _onDragEnd,
+                onVerticalDragCancel: _onDragCancel,
+                child: widget.nowPlaying,
+              ),
+            ),
+          );
 
-                          // Surface tint / artwork gradient painted AFTER blur.
-                          Positioned.fill(
-                            key: const ValueKey('morph-gradient'),
-                            child: DecoratedBox(
-                              decoration: BoxDecoration(
-                                gradient: LinearGradient(
-                                  begin: Alignment.topCenter,
-                                  end: Alignment.bottomCenter,
-                                  colors: [gradTop, gradMid, gradBottom],
-                                  stops: const [0.0, 0.56, 1.0],
-                                ),
-                              ),
-                            ),
-                          ),
-
-                          // Full Now Playing laid out at exact viewport size.
-                          Positioned(
-                            key: const ValueKey('morph-now-playing'),
-                            left: 0,
-                            top: 0,
-                            width: screenW,
-                            height: screenH,
-                            child: widget.nowPlaying,
-                          ),
-
-                          // Collapsed floating pill Mini Player pinned to top.
-                          Positioned(
-                            key: const ValueKey('morph-mini-player'),
-                            left: 0,
-                            right: 0,
-                            top: 0,
-                            child: dismissContentAlpha >= 0.999
-                                ? widget.miniPlayer
-                                : Opacity(
-                                    opacity: dismissContentAlpha,
-                                    child: widget.miniPlayer,
+          // Anchored floating Mini Player pill (68dp) melts smoothly away over
+          // [0.0, 0.20] without resizing its BackdropFilter every frame.
+          final miniPillNode = Positioned(
+            key: const ValueKey('morph-mini-pill'),
+            left: widget.collapsedHorizontalMargin,
+            right: widget.collapsedHorizontalMargin,
+            bottom: collapsedBottom,
+            height: collapsedHeight,
+            child: IgnorePointer(
+              ignoring: t > 0.16,
+              child: Visibility(
+                visible: showMiniPill,
+                maintainSize: true,
+                maintainAnimation: true,
+                maintainState: true,
+                child: Transform.translate(
+                  offset: Offset(0, dismissTranslateY),
+                  child: Transform.scale(
+                    scale: dismissScale,
+                    alignment: Alignment.center,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      dragStartBehavior: DragStartBehavior.down,
+                      onVerticalDragStart: _onDragStart,
+                      onVerticalDragUpdate: _onDragUpdate,
+                      onVerticalDragEnd: _onDragEnd,
+                      onVerticalDragCancel: _onDragCancel,
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(18.0),
+                          boxShadow: showMiniSurface &&
+                                  (1.0 - miniOutT) * dismissTintAlpha > 0.05
+                              ? [
+                                  BoxShadow(
+                                    color: Colors.black.withValues(
+                                      alpha: 0.22 *
+                                          (1.0 - miniOutT) *
+                                          dismissTintAlpha,
+                                    ),
+                                    blurRadius: 16,
+                                    blurStyle: BlurStyle.outer,
                                   ),
-                          ),
-
-                          // Single shared floating artwork morphing 1:1 with finger.
-                          // Skip Opacity saveLayer when fully opaque (most frames).
-                          if (artVisible > 0.01)
-                            Positioned.fromRect(
-                              key: const ValueKey('morph-artwork'),
-                              rect: artRect,
-                              child: IgnorePointer(
-                                child: Builder(
-                                  builder: (_) {
-                                    final artBox = DecoratedBox(
-                                      decoration: BoxDecoration(
-                                        borderRadius: BorderRadius.circular(
-                                          artRadius,
-                                        ),
-                                        boxShadow: shadowT > 0.01
-                                            ? [
-                                                BoxShadow(
-                                                  color: Colors.black
-                                                      .withValues(
-                                                        alpha: 0.40 * shadowT,
-                                                      ),
-                                                  blurRadius: 30.0,
-                                                  offset: Offset(
-                                                    0,
-                                                    14.0 * shadowT,
-                                                  ),
-                                                ),
-                                              ]
-                                            : null,
-                                      ),
-                                      child: ClipRRect(
-                                        borderRadius: BorderRadius.circular(
-                                          artRadius,
-                                        ),
-                                        clipBehavior: Clip.hardEdge,
-                                        child: artworkChild,
-                                      ),
-                                    );
-                                    return artVisible >= 0.999
-                                        ? artBox
-                                        : Opacity(
-                                            opacity: artVisible,
-                                            child: artBox,
-                                          );
-                                  },
+                                ]
+                              : null,
+                        ),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(18.0),
+                          clipBehavior: Clip.hardEdge,
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              if (showBlur)
+                                Positioned.fill(
+                                  key: const ValueKey('morph-blur'),
+                                  child: BackdropFilter.grouped(
+                                    filter: ui.ImageFilter.blur(
+                                      sigmaX: miniSigma,
+                                      sigmaY: miniSigma,
+                                    ),
+                                    child: const SizedBox.expand(),
+                                  ),
+                                )
+                              else
+                                const SizedBox.shrink(
+                                  key: ValueKey('morph-blur'),
                                 ),
+                              if (miniAlpha > 0.002)
+                                Positioned.fill(
+                                  key: const ValueKey('morph-mini-tint'),
+                                  child: ColoredBox(
+                                    color: widget.miniSurfaceColor.withValues(
+                                      alpha: miniAlpha,
+                                    ),
+                                  ),
+                                )
+                              else
+                                const SizedBox.shrink(
+                                  key: ValueKey('morph-mini-tint'),
+                                ),
+                              Positioned(
+                                key: const ValueKey('morph-mini-player'),
+                                left: 0,
+                                right: 0,
+                                top: 0,
+                                child: dismissContentAlpha >= 0.999
+                                    ? widget.miniPlayer
+                                    : Opacity(
+                                        opacity: dismissContentAlpha,
+                                        child: widget.miniPlayer,
+                                      ),
                               ),
-                            )
-                          else
-                            const SizedBox.shrink(
-                              key: ValueKey('morph-artwork'),
-                            ),
-                        ],
+                            ],
+                          ),
+                        ),
                       ),
                     ),
                   ),
@@ -639,12 +670,36 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
             ),
           );
 
-          // Fixed z-order & fixed keyed slots [scrim, sheetNode, navBarNode]:
-          // Because (navBarTop - sheetBottom) == 6 * (1 - t) >= 0 across the
-          // entire expand/collapse morph, they never overlap while expanding,
-          // the upward tab glow stays unclipped, AND toggling scrim never
-          // shifts/remounts sheetNode or navBarNode mid-drag.
+          // Keep SharedMorphArtwork mounted via Visibility so switching
+          // between Artwork and Lyrics/Queue modes never disposes or remounts
+          // the hero artwork decoder.
+          final rotatedArt = tiltAngle.abs() > 0.0005
+              ? Transform.rotate(angle: tiltAngle, child: artworkChild)
+              : artworkChild!;
+          final artworkNode = Positioned.fromRect(
+            key: const ValueKey('morph-artwork'),
+            rect: artRect,
+            child: IgnorePointer(
+              child: Visibility(
+                visible: artVisible > 0.01,
+                maintainSize: true,
+                maintainAnimation: true,
+                maintainState: true,
+                child: artVisible >= 0.999
+                    ? rotatedArt
+                    : Opacity(
+                        opacity: artVisible,
+                        child: rotatedArt,
+                      ),
+              ),
+            ),
+          );
+
+          // Fixed z-order & fixed keyed slots ensure zero remounts mid-drag,
+          // keep full-screen Now Playing unclipped edge-to-edge, and keep the
+          // dismissing mini pill + artwork tucked behind the bottom nav bar.
           return Stack(
+            key: widget.rectTracker.hostKey,
             fit: StackFit.expand,
             children: [
               if (scrimAlpha > 0.002)
@@ -659,7 +714,9 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
                 )
               else
                 const SizedBox.shrink(key: ValueKey('morph-scrim')),
-              sheetNode,
+              nowPlayingNode,
+              miniPillNode,
+              artworkNode,
               navBarNode,
             ],
           );

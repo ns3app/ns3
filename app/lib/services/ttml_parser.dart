@@ -94,11 +94,14 @@ class _TtmlParser {
     void collectAgents(_Node n) {
       if (n.name == 'agent') {
         final id = n.attrs['id'] ?? n.attrs['agent'];
-        if (id != null && id.isNotEmpty) {
-          agents[id] = n.attrs['name'] ??
-              n.attrs['singer'] ??
-              n.attrs['label'] ??
-              id;
+        final label = (n.attrs['name'] ?? n.attrs['singer'] ?? n.attrs['label'] ?? '').trim();
+        // Only store human-readable singer labels; never leak raw XML IDs
+        // like "v1" or "v2" into the lyrics UI.
+        if (id != null &&
+            id.isNotEmpty &&
+            label.isNotEmpty &&
+            label != id) {
+          agents[id] = label;
         }
       }
       for (final c in n.children) {
@@ -660,16 +663,19 @@ class _ParagraphBuilder {
   }
 
   void _addInternalWhitespaceSpan(String text, int? begin, int? end) {
-    final parts = text.split(RegExp(r'\s+')).where((p) => p.isNotEmpty).toList();
+    final parts =
+        text.split(RegExp(r'\s+')).where((p) => p.isNotEmpty).toList();
     if (parts.isEmpty) return;
 
     if (_inBg) {
       if (begin == null) return;
-      final totalMs = ((end ?? begin + 60) - begin).clamp(parts.length * 60, 20000);
+      final totalMs =
+          ((end ?? begin + 60) - begin).clamp(parts.length * 60, 20000);
       final perPart = totalMs ~/ parts.length;
       for (var i = 0; i < parts.length; i++) {
         final wStart = begin + i * perPart;
-        final wEnd = i == parts.length - 1 ? begin + totalMs : begin + (i + 1) * perPart;
+        final wEnd =
+            i == parts.length - 1 ? begin + totalMs : begin + (i + 1) * perPart;
         _currentBgSyllables.add(LyricSyllable(
           text: parts[i],
           startMs: wStart,
@@ -689,11 +695,13 @@ class _ParagraphBuilder {
 
     // Timed span with internal whitespace — emit separate words.
     _flushLeadWord();
-    final totalMs = ((end ?? begin + 60) - begin).clamp(parts.length * 60, 20000);
+    final totalMs =
+        ((end ?? begin + 60) - begin).clamp(parts.length * 60, 20000);
     final perPart = totalMs ~/ parts.length;
     for (var i = 0; i < parts.length; i++) {
       final wStart = begin + i * perPart;
-      final wEnd = i == parts.length - 1 ? begin + totalMs : begin + (i + 1) * perPart;
+      final wEnd =
+          i == parts.length - 1 ? begin + totalMs : begin + (i + 1) * perPart;
       _leadWords.add(LyricWord(
         text: parts[i],
         startMs: wStart,
@@ -704,7 +712,8 @@ class _ParagraphBuilder {
   }
 
   void _emitInterpolated(String text) {
-    final parts = text.split(RegExp(r'\s+')).where((p) => p.isNotEmpty).toList();
+    final parts =
+        text.split(RegExp(r'\s+')).where((p) => p.isNotEmpty).toList();
     if (parts.isEmpty) return;
     final start = pBegin ?? 0;
     final end = pEnd ?? start + parts.length * 200;

@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../backend.dart';
 import '../models.dart';
 import '../play.dart';
+import '../routes/card_zoom_route.dart';
 import '../services/app_log.dart';
 import '../services/extension_settings.dart';
 import '../services/library_store.dart';
@@ -36,7 +37,7 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> with MornyeHeaderScroll {
+class _HomeScreenState extends State<HomeScreen> with CollapsingHeaderScroll {
   static const List<String> _sectionOrder = [
     'song mixes',
     'albums for you',
@@ -48,8 +49,11 @@ class _HomeScreenState extends State<HomeScreen> with MornyeHeaderScroll {
   List<HomeShelf> _shelves = const [];
   int _feedToken = 0;
   int _feedGen = 0;
+  int _refreshRound = 0;
   int _lastTasteResetCount = 0;
   String _region = ExtensionSettings.instance.region;
+  final List<String> _seenTrackIds = [];
+  final List<String> _seenAlbumIds = [];
 
   bool _onScroll(ScrollNotification notification) =>
       onHeaderScroll(notification);
@@ -90,6 +94,7 @@ class _HomeScreenState extends State<HomeScreen> with MornyeHeaderScroll {
     if (mounted && cached != null && cached.shelves.isNotEmpty) {
       final filtered = _normalizeShelves(cached.shelves);
       if (filtered.isNotEmpty) {
+        _rememberShownShelves(filtered);
         setState(() => _shelves = filtered);
       }
     }
@@ -138,6 +143,22 @@ class _HomeScreenState extends State<HomeScreen> with MornyeHeaderScroll {
     return out;
   }
 
+  void _rememberShownShelves(List<HomeShelf> shelves) {
+    for (final shelf in shelves) {
+      final isSongMixes = shelf.title.trim().toLowerCase() == 'song mixes';
+      for (final item in shelf.items) {
+        if (item.id.isEmpty) continue;
+        final target = isSongMixes ? _seenTrackIds : _seenAlbumIds;
+        final cap = isSongMixes ? 144 : 84;
+        target.remove(item.id);
+        target.add(item.id);
+        if (target.length > cap) {
+          target.removeRange(0, target.length - cap);
+        }
+      }
+    }
+  }
+
   Future<void> _loadFeed({bool forceRefresh = false}) async {
     final token = ++_feedToken;
     setState(() {
@@ -147,6 +168,12 @@ class _HomeScreenState extends State<HomeScreen> with MornyeHeaderScroll {
 
     try {
       final profile = LibraryStore.instance.tasteProfile();
+      if (forceRefresh) {
+        _refreshRound++;
+        profile['excludeTrackIds'] = List<String>.from(_seenTrackIds);
+        profile['excludeAlbumIds'] = List<String>.from(_seenAlbumIds);
+        profile['refreshRound'] = _refreshRound;
+      }
       final rawHome = await widget.backend.callProvider(
         'metadata_provider',
         'getHomeFeed',
@@ -158,6 +185,7 @@ class _HomeScreenState extends State<HomeScreen> with MornyeHeaderScroll {
         final normalized = _normalizeShelves(parsed.shelves);
         if (normalized.isNotEmpty) {
           shelves = normalized;
+          _rememberShownShelves(normalized);
           unawaited(
             LibraryStore.instance.saveHomeCache(
               HomeFeed(
@@ -188,15 +216,14 @@ class _HomeScreenState extends State<HomeScreen> with MornyeHeaderScroll {
 
   void _openItem(SearchResult item) {
     if (item.itemType == 'album' || item.itemType == 'playlist') {
-      Navigator.of(context).push(
-        MaterialPageRoute(
-          builder: (_) => CollectionScreen(
-            backend: widget.backend,
-            kind: item.itemType,
-            id: item.id,
-            title: item.name,
-            source: item.source,
-          ),
+      pushCardPage<void>(
+        context,
+        (_) => CollectionScreen(
+          backend: widget.backend,
+          kind: item.itemType,
+          id: item.id,
+          title: item.name,
+          source: item.source,
         ),
       );
       return;
@@ -250,7 +277,7 @@ class _HomeScreenState extends State<HomeScreen> with MornyeHeaderScroll {
         final mediaPadding = MediaQuery.viewPaddingOf(context);
         final bottomClearance =
             math.max(mediaPadding.top + 56.0, mediaPadding.bottom + 56.0) +
-                68 +
+                74 +
                 24;
 
         return NotificationListener<ScrollNotification>(
@@ -692,7 +719,7 @@ class _ReleaseCarousel extends StatelessWidget {
         separatorBuilder: (_, __) => const SizedBox(width: 14),
         itemBuilder: (context, index) {
           final item = items[index];
-          return SizedBox(
+          final card = SizedBox(
             width: cardSize,
             child: InkWell(
               borderRadius: BorderRadius.circular(12),
@@ -730,6 +757,10 @@ class _ReleaseCarousel extends StatelessWidget {
               ),
             ),
           );
+          if (item.itemType == 'album' || item.itemType == 'playlist') {
+            return CardZoomSource(radius: 12, child: card);
+          }
+          return card;
         },
       ),
     );

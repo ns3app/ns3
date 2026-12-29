@@ -567,6 +567,157 @@ fn temp_path_for(path: &Path) -> Result<PathBuf> {
     )))
 }
 
+fn tag_string(tag: &Tag, key: ItemKey) -> String {
+    tag.get_strings(key)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn tag_first_string(tag: &Tag, keys: &[ItemKey]) -> String {
+    for key in keys {
+        let text = tag_string(tag, *key);
+        if !text.is_empty() {
+            return text;
+        }
+    }
+    String::new()
+}
+
+fn parse_leading_u32(value: &str) -> u32 {
+    let digits: String = value
+        .trim()
+        .chars()
+        .take_while(|character| character.is_ascii_digit())
+        .collect();
+    digits.parse::<u32>().unwrap_or(0)
+}
+
+fn tag_number(tag: &Tag, keys: &[ItemKey]) -> u32 {
+    for key in keys {
+        let value = tag.get_string(*key).unwrap_or("");
+        let parsed = parse_leading_u32(value);
+        if parsed > 0 {
+            return parsed;
+        }
+    }
+    0
+}
+
+fn tag_explicit(tag: &Tag) -> bool {
+    let Some(value) = tag.get_string(ItemKey::ParentalAdvisory) else {
+        return false;
+    };
+    let normalized = value.trim().to_ascii_lowercase();
+    !matches!(
+        normalized.as_str(),
+        "" | "0" | "2" | "false" | "clean" | "none" | "no"
+    )
+}
+
+fn pick_cover_picture(tag: &Tag) -> Option<&Picture> {
+    tag.pictures()
+        .iter()
+        .find(|picture| is_cover_like(picture))
+        .or_else(|| tag.pictures().first())
+}
+
+/// Read embedded metadata, cover and lyrics from an audio file.
+pub fn read_tags(path: &Path) -> Result<Value> {
+    let metadata = fs::metadata(path)
+        .map_err(|error| Ns3Error::new(format!("audio file unavailable: {error}")))?;
+    if !metadata.is_file() {
+        return Err(Ns3Error::new("audio path is not a file"));
+    }
+    if metadata.len() == 0 {
+        return Err(Ns3Error::new("audio file is empty"));
+    }
+
+    let tagged = read_tagged(path)?;
+    let file_type = tagged.file_type();
+    let properties = tagged.properties();
+    let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) else {
+        return Ok(json!({
+            "path": path.to_string_lossy(),
+            "format": format_name(file_type),
+            "tagType": "",
+            "durationMs": properties.duration().as_millis() as u64,
+            "title": "",
+            "artist": "",
+            "album": "",
+            "albumArtist": "",
+            "trackNumber": 0,
+            "trackTotal": 0,
+            "discNumber": 0,
+            "discTotal": 0,
+            "releaseDate": "",
+            "genre": "",
+            "label": "",
+            "composer": "",
+            "copyright": "",
+            "comment": "",
+            "isrc": "",
+            "upc": "",
+            "explicit": false,
+            "lyrics": "",
+            "hasCover": false,
+            "hasLyrics": false,
+            "coverMime": "",
+            "coverBase64": "",
+            "pictures": 0,
+        }));
+    };
+
+    let lyrics = tag_first_string(tag, &[ItemKey::UnsyncLyrics, ItemKey::Lyrics]);
+    let cover = pick_cover_picture(tag);
+    let cover_mime = cover
+        .map(|picture| picture.mime_type().map(|mime| mime.as_str().to_string()))
+        .unwrap_or(None)
+        .unwrap_or_default();
+    let cover_base64 = cover
+        .filter(|picture| !picture.data().is_empty() && picture.data().len() <= MAX_COVER_BYTES)
+        .map(|picture| BASE64.encode(picture.data()))
+        .unwrap_or_default();
+
+    Ok(json!({
+        "path": path.to_string_lossy(),
+        "format": format_name(file_type),
+        "tagType": tag_type_name(tag.tag_type()),
+        "durationMs": properties.duration().as_millis() as u64,
+        "bitrateKbps": properties.overall_bitrate().unwrap_or(0),
+        "sampleRate": properties.sample_rate().unwrap_or(0),
+        "bitDepth": properties.bit_depth().unwrap_or(0),
+        "channels": properties.channels().unwrap_or(0),
+        "title": tag_string(tag, ItemKey::TrackTitle),
+        "artist": tag_string(tag, ItemKey::TrackArtist),
+        "album": tag_string(tag, ItemKey::AlbumTitle),
+        "albumArtist": tag_first_string(tag, &[ItemKey::AlbumArtist]),
+        "trackNumber": tag_number(tag, &[ItemKey::TrackNumber]),
+        "trackTotal": tag_number(tag, &[ItemKey::TrackTotal]),
+        "discNumber": tag_number(tag, &[ItemKey::DiscNumber]),
+        "discTotal": tag_number(tag, &[ItemKey::DiscTotal]),
+        "releaseDate": tag_first_string(
+            tag,
+            &[ItemKey::RecordingDate, ItemKey::Year, ItemKey::ReleaseDate],
+        ),
+        "genre": tag_string(tag, ItemKey::Genre),
+        "label": tag_first_string(tag, &[ItemKey::Label, ItemKey::Publisher]),
+        "composer": tag_string(tag, ItemKey::Composer),
+        "copyright": tag_string(tag, ItemKey::CopyrightMessage),
+        "comment": tag_string(tag, ItemKey::Comment),
+        "isrc": tag_first_string(tag, &[ItemKey::Isrc]),
+        "upc": tag_first_string(tag, &[ItemKey::Barcode]),
+        "explicit": tag_explicit(tag),
+        "lyrics": lyrics,
+        "hasLyrics": !lyrics.is_empty(),
+        "hasCover": cover.is_some(),
+        "coverMime": cover_mime,
+        "coverBase64": cover_base64,
+        "pictures": tag.pictures().len(),
+    }))
+}
+
 /// Write tags/cover/lyrics into the audio file at `path`, swapping atomically.
 pub fn write_tags(request: &TagWriteRequest) -> Result<Value> {
     let path = request.path.as_path();
@@ -848,6 +999,55 @@ mod tests {
             .filter_map(|entry| entry.ok())
             .count();
         assert_eq!(leftovers, 1, "temp file was not cleaned up");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_written_tags_cover_and_lyrics_back() {
+        let dir = temp_dir("read-back");
+        let path = dir.join("read.flac");
+        fs::copy(fixture("full_test.flac"), &path).unwrap();
+        let request = TagWriteRequest {
+            path: path.clone(),
+            track: sample_track(),
+            cover: Some(CoverInput {
+                bytes: png_bytes(),
+                mime: Some("image/png".to_string()),
+            }),
+            lyrics: Some("[00:01.00] Hello world".to_string()),
+        };
+        write_tags(&request).expect("write");
+
+        let read = read_tags(&path).expect("read tags");
+        assert_eq!(read["format"], "flac");
+        assert_eq!(read["title"], "Test Song");
+        assert_eq!(read["artist"], "Test Artist");
+        assert_eq!(read["album"], "Test Album");
+        assert_eq!(read["albumArtist"], "Album Artist");
+        assert_eq!(read["trackNumber"], 3);
+        assert_eq!(read["trackTotal"], 12);
+        assert_eq!(read["discNumber"], 1);
+        assert_eq!(read["discTotal"], 2);
+        assert_eq!(read["genre"], "Pop");
+        assert_eq!(read["isrc"], "USRC17607839");
+        assert_eq!(read["upc"], "012345678905");
+        // VorbisComments has no parental-advisory field; it is only stored in
+        // formats that support it (ID3v2/MP4).
+        assert_eq!(read["explicit"], false);
+        assert_eq!(read["hasCover"], true);
+        assert_eq!(read["hasLyrics"], true);
+        assert_eq!(read["coverMime"], "image/png");
+        assert_eq!(
+            BASE64
+                .decode(read["coverBase64"].as_str().unwrap())
+                .unwrap(),
+            png_bytes()
+        );
+        assert!(read["lyrics"].as_str().unwrap().contains("Hello world"));
+        assert!(read["durationMs"].as_u64().unwrap() > 0);
+
+        let missing = read_tags(&dir.join("absent.flac")).expect_err("missing file");
+        assert!(missing.to_string().contains("unavailable"));
         let _ = fs::remove_dir_all(&dir);
     }
 

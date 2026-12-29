@@ -144,6 +144,12 @@ void main() {
 
     final manifestFile = File('${tempDir.path}/downloads.json');
     expect(manifestFile.existsSync(), isTrue);
+    await _waitForManifest(
+      manifestFile,
+      (entries) =>
+          entries.length == 1 &&
+          (entries.first as Map)['status'] == 'completed',
+    );
     final decoded = jsonDecode(await manifestFile.readAsString()) as Map;
     final entries = decoded['entries'] as List;
     expect(entries.length, 1);

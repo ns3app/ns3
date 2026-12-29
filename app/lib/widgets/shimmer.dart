@@ -59,13 +59,13 @@ class TrackListSkeleton extends StatelessWidget {
     final color = Theme.of(context).colorScheme.surfaceContainerHighest;
 
     Widget block(double width, double height) => Container(
-      width: width,
-      height: height,
-      decoration: BoxDecoration(
-        color: color,
-        borderRadius: BorderRadius.circular(8),
-      ),
-    );
+          width: width,
+          height: height,
+          decoration: BoxDecoration(
+            color: color,
+            borderRadius: BorderRadius.circular(8),
+          ),
+        );
 
     return Shimmer(
       child: ListView.separated(

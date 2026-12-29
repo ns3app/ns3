@@ -56,6 +56,7 @@ pub struct Env {
     pub canonical_data_dir: PathBuf,
     pub manifest: Manifest,
     pub client: reqwest::blocking::Client,
+    proxied_client: Mutex<Option<(String, reqwest::blocking::Client)>>,
     pub cookies: Arc<ClearableCookieJar>,
     pub storage: Mutex<Map<String, Value>>,
     pub credentials: Mutex<Map<String, Value>>,
@@ -91,6 +92,7 @@ impl Env {
             canonical_data_dir,
             manifest,
             client,
+            proxied_client: Mutex::new(None),
             cookies,
             storage: Mutex::new(storage),
             credentials: Mutex::new(credentials),
@@ -119,6 +121,31 @@ impl Env {
 
     pub fn debug_enabled(&self) -> bool {
         lock(&self.settings).debug_enabled()
+    }
+
+    /// Return a cached HTTP client routed through `proxy_url` with the same
+    /// cookie jar, redirect allowlist, and strict TLS verification as `client`.
+    pub fn proxied_client(&self, proxy_url: &str) -> Result<reqwest::blocking::Client> {
+        let mut slot = lock(&self.proxied_client);
+        if let Some((cached_url, client)) = slot.as_ref() {
+            if cached_url == proxy_url {
+                return Ok(client.clone());
+            }
+        }
+        let proxy = reqwest::Proxy::all(proxy_url)
+            .map_err(|error| Ns3Error::new(format!("invalid proxy URL: {error}")))?;
+        let tls = tls_client_config()?;
+        let redirect_policy = extension_redirect_policy(self.manifest.permissions.clone());
+        let client = reqwest::blocking::Client::builder()
+            .proxy(proxy)
+            .cookie_provider(self.cookies.clone())
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(15))
+            .redirect(redirect_policy)
+            .tls_backend_preconfigured(tls)
+            .build()?;
+        *slot = Some((proxy_url.to_string(), client.clone()));
+        Ok(client)
     }
 
     pub fn save_storage(&self) -> Result<()> {

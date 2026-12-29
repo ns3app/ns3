@@ -4,7 +4,7 @@ import '../models.dart';
 import '../widgets/glow_button.dart';
 import 'player_sheet_controller.dart';
 
-/// Floating pill Mini Player (`~60dp` height, `44x44dp` empty artwork slot)
+/// Floating pill Mini Player (`68dp` height, `50x50dp` empty artwork slot)
 /// hosted persistently inside [PlayerMorphHost].
 ///
 /// Fades content out rapidly (`t` in `[0.0, 0.16]`) and disables pointer hit
@@ -39,12 +39,12 @@ class MiniPlayerScreen extends StatelessWidget {
     required this.error,
     required this.onTogglePlay,
     required this.onRetry,
-    this.miniHeight = 60.0,
+    this.miniHeight = 68.0,
     this.bottomSafeArea = 0.0,
     this.horizontalOffset,
   });
 
-  static const double artworkSize = 44.0;
+  static const double artworkSize = 50.0;
 
   @override
   Widget build(BuildContext context) {
@@ -55,7 +55,7 @@ class MiniPlayerScreen extends StatelessWidget {
       child: SizedBox(
         height: miniHeight,
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(10, 8, 6, 8),
+          padding: const EdgeInsets.fromLTRB(9, 9, 6, 9),
           child: Row(
             children: [
               // Empty target slot for the shared floating artwork at t == 0.0.
@@ -76,12 +76,12 @@ class MiniPlayerScreen extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.titleMedium?.copyWith(
                         color: scheme.onSurface,
-                        fontSize: 15,
+                        fontSize: 15.5,
                         fontWeight: FontWeight.w700,
                         height: 1.15,
                       ),
                     ),
-                    const SizedBox(height: 1),
+                    const SizedBox(height: 1.5),
                     Text(
                       error ??
                           (track.artists.isEmpty
@@ -93,7 +93,7 @@ class MiniPlayerScreen extends StatelessWidget {
                         color: error != null
                             ? scheme.error
                             : scheme.onSurfaceVariant,
-                        fontSize: 12.5,
+                        fontSize: 13,
                         height: 1.15,
                       ),
                     ),
@@ -132,7 +132,7 @@ class MiniPlayerScreen extends StatelessWidget {
                   glowColor: scheme.primary,
                   icon: Icon(
                     playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                    size: 26,
+                    size: 28,
                     color: scheme.onSurface,
                   ),
                   onPressed: onTogglePlay,

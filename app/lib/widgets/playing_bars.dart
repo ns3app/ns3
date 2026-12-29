@@ -79,11 +79,11 @@ class _PlayingBarsState extends State<PlayingBars>
   }
 
   Widget _bar(double w, double h, Color color) => Container(
-    width: w,
-    height: h,
-    decoration: BoxDecoration(
-      color: color,
-      borderRadius: BorderRadius.circular(w),
-    ),
-  );
+        width: w,
+        height: h,
+        decoration: BoxDecoration(
+          color: color,
+          borderRadius: BorderRadius.circular(w),
+        ),
+      );
 }

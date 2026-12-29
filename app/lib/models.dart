@@ -333,6 +333,10 @@ class Track {
   /// calls (stream resolution, lyrics, recommendations) back to its source.
   final String source;
 
+  /// Local filesystem path for scanned device audio or offline downloads.
+  /// Streaming-only tracks leave this empty.
+  final String filePath;
+
   // Rich metadata (see [TrackMetadata]).
   final String albumArtist;
   final int trackNumber;
@@ -364,6 +368,7 @@ class Track {
     this.images = '',
     this.isrc = '',
     this.source = '',
+    this.filePath = '',
     this.albumArtist = '',
     this.trackNumber = 0,
     this.discNumber = 0,
@@ -410,6 +415,7 @@ class Track {
           '${json['images'] ?? json['cover_url'] ?? json['coverUrl'] ?? json['thumbnail'] ?? ''}',
       isrc: '${json['isrc'] ?? ''}',
       source: '${json['source'] ?? ''}',
+      filePath: '${json['file_path'] ?? json['filePath'] ?? ''}',
       albumArtist: rich.albumArtist,
       trackNumber: rich.trackNumber,
       discNumber: rich.discNumber,
@@ -467,6 +473,7 @@ class Track {
     String? images,
     String? isrc,
     String? source,
+    String? filePath,
     String? albumArtist,
     int? trackNumber,
     int? discNumber,
@@ -494,6 +501,7 @@ class Track {
         images: images ?? this.images,
         isrc: isrc ?? this.isrc,
         source: source ?? this.source,
+        filePath: filePath ?? this.filePath,
         albumArtist: albumArtist ?? this.albumArtist,
         trackNumber: trackNumber ?? this.trackNumber,
         discNumber: discNumber ?? this.discNumber,
@@ -523,6 +531,7 @@ class Track {
       durationMs: durationMs > 0 ? durationMs : candidate.durationMs,
       images: images.isNotEmpty ? images : candidate.images,
       isrc: isrc.isNotEmpty ? isrc : candidate.isrc,
+      filePath: filePath.isNotEmpty ? filePath : candidate.filePath,
       albumArtist: albumArtist.isNotEmpty ? albumArtist : candidate.albumArtist,
       trackNumber: trackNumber > 0 ? trackNumber : candidate.trackNumber,
       discNumber: discNumber > 0 ? discNumber : candidate.discNumber,
@@ -600,6 +609,7 @@ class Track {
         'images': images,
         'isrc': isrc,
         'source': source,
+        if (filePath.isNotEmpty) 'file_path': filePath,
         if (albumArtist.isNotEmpty) 'album_artist': albumArtist,
         if (trackNumber > 0) 'track_number': trackNumber,
         if (discNumber > 0) 'disc_number': discNumber,
@@ -937,6 +947,122 @@ class UserPlaylist {
         id: id,
         name: name ?? this.name,
         tracks: tracks ?? this.tracks,
+        createdAtMs: createdAtMs,
+      );
+}
+
+/// One condition inside a saved smart playlist.
+class SmartPlaylistRule {
+  /// Track field to evaluate: title, artist, album, album_artist, genre, isrc,
+  /// liked, downloaded, local, explicit, isExplicit, playCount,
+  /// completedCount, skipCount, lastPlayedDays, durationMinutes,
+  /// releaseYear.
+  final String field;
+
+  /// Comparison operator: contains, not_contains, equals, not_equals,
+  /// starts_with, is, is_not, gte, lte, eq, gt, lt, within, older_than,
+  /// never, played.
+  final String operator;
+  final String value;
+
+  const SmartPlaylistRule({
+    required this.field,
+    required this.operator,
+    this.value = '',
+  });
+
+  factory SmartPlaylistRule.fromJson(Map<String, dynamic> json) =>
+      SmartPlaylistRule(
+        field: '${json['field'] ?? ''}',
+        operator: '${json['operator'] ?? json['op'] ?? 'contains'}',
+        value: '${json['value'] ?? ''}',
+      );
+
+  Map<String, dynamic> toJson() => {
+        'field': field,
+        'operator': operator,
+        'value': value,
+      };
+
+  SmartPlaylistRule copyWith(
+          {String? field, String? operator, String? value}) =>
+      SmartPlaylistRule(
+        field: field ?? this.field,
+        operator: operator ?? this.operator,
+        value: value ?? this.value,
+      );
+}
+
+/// Saved rule-based playlist. Evaluation happens at render time against the
+/// current library, downloads, local scan and play statistics.
+class SmartPlaylist {
+  final String id;
+  final String name;
+  final List<SmartPlaylistRule> rules;
+  final bool matchAll;
+  final String sortBy;
+  final bool descending;
+  final int limit;
+  final int createdAtMs;
+
+  const SmartPlaylist({
+    required this.id,
+    required this.name,
+    this.rules = const [],
+    this.matchAll = true,
+    this.sortBy = 'title',
+    this.descending = false,
+    this.limit = 100,
+    this.createdAtMs = 0,
+  });
+
+  factory SmartPlaylist.fromJson(Map<String, dynamic> json) => SmartPlaylist(
+        id: '${json['id'] ?? ''}',
+        name: '${json['name'] ?? 'Smart playlist'}',
+        rules: ((json['rules'] as List?) ?? const [])
+            .whereType<Map>()
+            .map(
+              (entry) =>
+                  SmartPlaylistRule.fromJson(Map<String, dynamic>.from(entry)),
+            )
+            .where((rule) => rule.field.isNotEmpty)
+            .toList(growable: false),
+        matchAll: json['matchAll'] != false && json['match_all'] != false,
+        sortBy: '${json['sortBy'] ?? json['sort_by'] ?? 'title'}',
+        descending: json['descending'] == true || json['descending'] == 'true',
+        limit: ((json['limit'] as num?)?.toInt() ?? 100).clamp(1, 1000),
+        createdAtMs:
+            ((json['createdAtMs'] ?? json['created_at_ms']) as num?)?.toInt() ??
+                0,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'rules': rules.map((rule) => rule.toJson()).toList(),
+        'matchAll': matchAll,
+        'sortBy': sortBy,
+        'descending': descending,
+        'limit': limit,
+        'createdAtMs': createdAtMs,
+      };
+
+  SmartPlaylist copyWith({
+    String? name,
+    List<SmartPlaylistRule>? rules,
+    bool? matchAll,
+    String? sortBy,
+    bool? descending,
+    int? limit,
+  }) =>
+      SmartPlaylist(
+        id: id,
+        name: name ?? this.name,
+        rules: rules ?? this.rules,
+        matchAll: matchAll ?? this.matchAll,
+        sortBy: sortBy ?? this.sortBy,
+        descending: descending ?? this.descending,
+        limit: limit ?? this.limit,
         createdAtMs: createdAtMs,
       );
 }

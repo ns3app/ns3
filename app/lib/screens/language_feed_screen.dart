@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../backend.dart';
 import '../models.dart';
 import '../play.dart';
+import '../routes/card_zoom_route.dart';
 import '../services/library_store.dart';
 import '../services/player_controller.dart';
 import '../widgets/common.dart';
@@ -282,16 +283,18 @@ class _LanguageFeedScreenState extends State<LanguageFeedScreen> {
                                         const SizedBox(width: 14),
                                     itemBuilder: (context, index) {
                                       final item = _albums[index];
-                                      return SizedBox(
-                                        width: 154,
-                                        child: InkWell(
-                                          borderRadius:
-                                              BorderRadius.circular(12),
-                                          splashFactory: NoSplash.splashFactory,
-                                          onTap: () =>
-                                              Navigator.of(context).push(
-                                            MaterialPageRoute(
-                                              builder: (_) => CollectionScreen(
+                                      return CardZoomSource(
+                                        radius: 12,
+                                        child: SizedBox(
+                                          width: 154,
+                                          child: InkWell(
+                                            borderRadius:
+                                                BorderRadius.circular(12),
+                                            splashFactory:
+                                                NoSplash.splashFactory,
+                                            onTap: () => pushCardPage<void>(
+                                              context,
+                                              (_) => CollectionScreen(
                                                 backend: widget.backend,
                                                 kind: 'album',
                                                 id: item.id,
@@ -299,42 +302,45 @@ class _LanguageFeedScreenState extends State<LanguageFeedScreen> {
                                                 source: item.source,
                                               ),
                                             ),
-                                          ),
-                                          child: Column(
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.start,
-                                            children: [
-                                              CoverArt(
-                                                url: item.coverUrl,
-                                                size: 154,
-                                                radius: 12,
-                                                fallback: Icons.album_rounded,
-                                              ),
-                                              const SizedBox(height: 8),
-                                              Text(
-                                                item.name,
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: theme
-                                                    .textTheme.bodyMedium
-                                                    ?.copyWith(
-                                                  fontWeight: FontWeight.w700,
-                                                  fontSize: 14,
+                                            child: Column(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
+                                              children: [
+                                                CoverArt(
+                                                  url: item.coverUrl,
+                                                  size: 154,
+                                                  radius: 12,
+                                                  fallback: Icons.album_rounded,
                                                 ),
-                                              ),
-                                              const SizedBox(height: 2),
-                                              Text(
-                                                item.displaySubtitle,
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: theme.textTheme.bodySmall
-                                                    ?.copyWith(
-                                                  color:
-                                                      scheme.onSurfaceVariant,
-                                                  fontSize: 12.5,
+                                                const SizedBox(height: 8),
+                                                Text(
+                                                  item.name,
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: theme
+                                                      .textTheme.bodyMedium
+                                                      ?.copyWith(
+                                                    fontWeight: FontWeight.w700,
+                                                    fontSize: 14,
+                                                  ),
                                                 ),
-                                              ),
-                                            ],
+                                                const SizedBox(height: 2),
+                                                Text(
+                                                  item.displaySubtitle,
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: theme
+                                                      .textTheme.bodySmall
+                                                      ?.copyWith(
+                                                    color:
+                                                        scheme.onSurfaceVariant,
+                                                    fontSize: 12.5,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
                                           ),
                                         ),
                                       );

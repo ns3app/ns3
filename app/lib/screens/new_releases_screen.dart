@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../backend.dart';
 import '../models.dart';
+import '../routes/card_zoom_route.dart';
 import '../services/library_store.dart';
 import '../widgets/common.dart';
 import '../widgets/cover_art.dart';
@@ -130,11 +131,13 @@ class _NewReleasesScreenState extends State<NewReleasesScreen> {
                             itemCount: _items.length,
                             itemBuilder: (context, index) {
                               final item = _items[index];
-                              return InkWell(
-                                borderRadius: BorderRadius.circular(14),
-                                onTap: () => Navigator.of(context).push(
-                                  MaterialPageRoute(
-                                    builder: (_) => CollectionScreen(
+                              return CardZoomSource(
+                                radius: 12,
+                                child: InkWell(
+                                  borderRadius: BorderRadius.circular(14),
+                                  onTap: () => pushCardPage<void>(
+                                    context,
+                                    (_) => CollectionScreen(
                                       backend: widget.backend,
                                       kind: item.itemType == 'playlist'
                                           ? 'playlist'
@@ -144,39 +147,40 @@ class _NewReleasesScreenState extends State<NewReleasesScreen> {
                                       source: item.source,
                                     ),
                                   ),
-                                ),
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    CoverArt(
-                                      url: item.coverUrl,
-                                      size: coverSize,
-                                      radius: 12,
-                                      fallback: item.icon,
-                                    ),
-                                    const SizedBox(height: 8),
-                                    Text(
-                                      item.name,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style:
-                                          theme.textTheme.bodyMedium?.copyWith(
-                                        fontWeight: FontWeight.w700,
-                                        fontSize: 14,
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      CoverArt(
+                                        url: item.coverUrl,
+                                        size: coverSize,
+                                        radius: 12,
+                                        fallback: item.icon,
                                       ),
-                                    ),
-                                    const SizedBox(height: 2),
-                                    Text(
-                                      item.displaySubtitle,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style:
-                                          theme.textTheme.bodySmall?.copyWith(
-                                        color: scheme.onSurfaceVariant,
+                                      const SizedBox(height: 8),
+                                      Text(
+                                        item.name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: theme.textTheme.bodyMedium
+                                            ?.copyWith(
+                                          fontWeight: FontWeight.w700,
+                                          fontSize: 14,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        item.displaySubtitle,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style:
+                                            theme.textTheme.bodySmall?.copyWith(
+                                          color: scheme.onSurfaceVariant,
                                         fontSize: 12.5,
                                       ),
-                                    ),
-                                  ],
+                                      ),
+                                    ],
+                                  ),
                                 ),
                               );
                             },

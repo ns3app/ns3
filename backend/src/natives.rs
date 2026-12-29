@@ -204,6 +204,129 @@ fn install_file_native<'js>(ctx: &Ctx<'js>, env: Arc<Env>) -> rquickjs::Result<(
  * HTTP
  * ========================================================================*/
 
+fn send_once(
+    client: &reqwest::blocking::Client,
+    method: &reqwest::Method,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&str>,
+    timeout: Duration,
+) -> std::result::Result<reqwest::blocking::Response, reqwest::Error> {
+    let mut request = client.request(method.clone(), url).timeout(timeout);
+    for (key, value) in headers {
+        request = request.header(key, value);
+    }
+    if let Some(body) = body {
+        request = request.body(body.to_string());
+    }
+    request.send()
+}
+
+fn send_with_proxy(
+    env: &Env,
+    method: &reqwest::Method,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&str>,
+) -> Result<reqwest::blocking::Response> {
+    let routing = crate::proxy::prepare_routing();
+    match routing.mode {
+        crate::proxy::ProxyMode::Off => Ok(send_once(
+            &env.client,
+            method,
+            url,
+            headers,
+            body,
+            Duration::from_secs(30),
+        )?),
+        crate::proxy::ProxyMode::Custom => {
+            if routing.custom_url.is_empty() {
+                return Ok(send_once(
+                    &env.client,
+                    method,
+                    url,
+                    headers,
+                    body,
+                    Duration::from_secs(30),
+                )?);
+            }
+            let client = env.proxied_client(&routing.custom_url)?;
+            match send_once(&client, method, url, headers, body, Duration::from_secs(15)) {
+                Ok(resp) => Ok(resp),
+                Err(err) if routing.direct_fallback => {
+                    crate::proxy::mark_proxy_failed(&routing.custom_url, &err.to_string());
+                    Ok(send_once(
+                        &env.client,
+                        method,
+                        url,
+                        headers,
+                        body,
+                        Duration::from_secs(30),
+                    )?)
+                }
+                Err(err) => Err(err.into()),
+            }
+        }
+        crate::proxy::ProxyMode::Free => {
+            let mut last_err: Option<Ns3Error> = None;
+            let mut fallback_resp: Option<reqwest::blocking::Response> = None;
+            let total = routing.free_candidates.len();
+            for (idx, candidate) in routing.free_candidates.iter().enumerate() {
+                let client = match env.proxied_client(&candidate.url) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        last_err = Some(err);
+                        continue;
+                    }
+                };
+                match send_once(&client, method, url, headers, body, Duration::from_secs(15)) {
+                    Ok(resp) => {
+                        let code = resp.status().as_u16();
+                        if code == 407 {
+                            crate::proxy::mark_proxy_failed(
+                                &candidate.url,
+                                "proxy auth required (HTTP 407)",
+                            );
+                            last_err = Some(Ns3Error::new("proxy returned HTTP 407"));
+                            continue;
+                        }
+                        // On 403/429 (common geo-block / rate-limit), try one more
+                        // proxy when available; keep the original response if retry fails.
+                        if (code == 403 || code == 429) && idx + 1 < total {
+                            fallback_resp = Some(resp);
+                            continue;
+                        }
+                        crate::proxy::mark_proxy_ok(candidate);
+                        return Ok(resp);
+                    }
+                    Err(err) => {
+                        crate::proxy::mark_proxy_failed(&candidate.url, &err.to_string());
+                        last_err = Some(err.into());
+                    }
+                }
+            }
+            if let Some(resp) = fallback_resp {
+                return Ok(resp);
+            }
+            if routing.direct_fallback {
+                return Ok(send_once(
+                    &env.client,
+                    method,
+                    url,
+                    headers,
+                    body,
+                    Duration::from_secs(30),
+                )?);
+            }
+            Err(last_err.unwrap_or_else(|| {
+                Ns3Error::new(
+                    "no working free proxies available (refresh pool or enable direct fallback)",
+                )
+            }))
+        }
+    }
+}
+
 fn http_request(
     env: &Env,
     method: &str,
@@ -216,22 +339,13 @@ fn http_request(
     let method = reqwest::Method::from_bytes(method.as_bytes())
         .map_err(|_| Ns3Error::new(format!("invalid HTTP method: {method}")))?;
 
-    let headers: Map<String, Value> = serde_json::from_str(headers_json).unwrap_or_default();
-    let mut request = env
-        .client
-        .request(method, url)
-        .timeout(Duration::from_secs(30));
+    let raw_headers: Map<String, Value> = serde_json::from_str(headers_json).unwrap_or_default();
+    let headers: Vec<(String, String)> = raw_headers
+        .into_iter()
+        .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
+        .collect();
 
-    for (key, value) in headers {
-        if let Some(text) = value.as_str() {
-            request = request.header(key, text);
-        }
-    }
-    if let Some(body) = body {
-        request = request.body(body);
-    }
-
-    let response = request.send()?;
+    let response = send_with_proxy(env, &method, url, &headers, body.as_deref())?;
     validate_redirect_response(env, url, &response)?;
     let status = response.status();
     let response_headers = response.headers().clone();

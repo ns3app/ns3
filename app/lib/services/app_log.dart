@@ -34,7 +34,7 @@ class LogEntry {
     final stamp = compactTime
         ? '${two(t.hour)}:${two(t.minute)}:${two(t.second)}.${three(t.millisecond)}'
         : '${t.year}-${two(t.month)}-${two(t.day)} '
-              '${two(t.hour)}:${two(t.minute)}:${two(t.second)}.${three(t.millisecond)}';
+            '${two(t.hour)}:${two(t.minute)}:${two(t.second)}.${three(t.millisecond)}';
     final buffer = StringBuffer()
       ..write('$stamp ${level.toUpperCase().padRight(5)} [$tag] $message');
     final trace = stack?.trimRight();
@@ -45,6 +45,21 @@ class LogEntry {
     }
     return buffer.toString();
   }
+}
+
+/// One extension-owned diagnostic log file (`<dataRoot>/<name>/ns3.log`).
+class ExtensionLogInfo {
+  final String extension;
+  final String path;
+  final int bytes;
+  final int modifiedAtMs;
+
+  const ExtensionLogInfo({
+    required this.extension,
+    required this.path,
+    this.bytes = 0,
+    this.modifiedAtMs = 0,
+  });
 }
 
 /// Persistent diagnostic logger.
@@ -79,6 +94,7 @@ class AppLog extends ChangeNotifier {
   bool get ready => _ready;
   int get dropped => _dropped;
   String? get appLogPath => _file?.path;
+  String? get dataRoot => _baseDir == null ? null : '$_baseDir/extension-data';
   String? get extensionLogPath =>
       _baseDir == null ? null : '$_baseDir/extension-data/ns3-stream/ns3.log';
 
@@ -191,10 +207,40 @@ class AppLog extends ChangeNotifier {
     return _entries.map((entry) => entry.format()).join('\n');
   }
 
-  /// Tail of the extension's own `ns3.log` (bounded to the last 256 KiB).
-  Future<String> readExtensionLog() async {
-    final path = extensionLogPath;
-    if (path == null) return '';
+  /// Discover all `<dataRoot>/<extension>/ns3.log` files on disk.
+  Future<List<ExtensionLogInfo>> listExtensionLogs() async {
+    final root = dataRoot;
+    if (root == null) return const [];
+    final dir = Directory(root);
+    if (!await dir.exists()) return const [];
+    final logs = <ExtensionLogInfo>[];
+    try {
+      await for (final entity in dir.list()) {
+        if (entity is! Directory) continue;
+        final name =
+            entity.uri.pathSegments.where((segment) => segment.isNotEmpty).last;
+        final logFile = File('${entity.path}/ns3.log');
+        try {
+          if (!await logFile.exists()) continue;
+          final stat = await logFile.stat();
+          logs.add(
+            ExtensionLogInfo(
+              extension: name,
+              path: logFile.path,
+              bytes: stat.size,
+              modifiedAtMs: stat.modified.millisecondsSinceEpoch,
+            ),
+          );
+        } catch (_) {}
+      }
+    } catch (_) {
+      return const [];
+    }
+    logs.sort((a, b) => a.extension.compareTo(b.extension));
+    return logs;
+  }
+
+  Future<String> _readLogTail(String path) async {
     try {
       final file = File(path);
       if (!await file.exists()) return '';
@@ -217,18 +263,58 @@ class AppLog extends ChangeNotifier {
     }
   }
 
-  /// Combined app + extension log text for clipboard export.
+  /// Tail of one extension's `ns3.log` (bounded to the last 256 KiB).
+  Future<String> readExtensionLogFor(String extension) async {
+    final root = dataRoot;
+    if (root == null) return '';
+    final safe = extension.trim();
+    if (safe.isEmpty ||
+        safe.contains('/') ||
+        safe.contains('\\') ||
+        safe.contains('..')) {
+      return '';
+    }
+    return _readLogTail('$root/$safe/ns3.log');
+  }
+
+  /// Tail of the primary extension's `ns3.log` (prefers `ns3-stream`).
+  Future<String> readExtensionLog() async {
+    final logs = await listExtensionLogs();
+    if (logs.isEmpty) {
+      final path = extensionLogPath;
+      return path == null ? '' : _readLogTail(path);
+    }
+    final preferred = logs.firstWhere(
+      (entry) => entry.extension == 'ns3-stream',
+      orElse: () => logs.first,
+    );
+    return readExtensionLogFor(preferred.extension);
+  }
+
+  /// Combined app + all extension log text for clipboard export.
   Future<String> exportText() async {
     final app = await readAppLog();
-    final extension = await readExtensionLog();
     final buffer = StringBuffer()
       ..writeln('==== ns3 APP LOG ====')
       ..writeln(app.trimRight());
-    if (extension.trim().isNotEmpty) {
+    final logs = await listExtensionLogs();
+    if (logs.isEmpty) {
+      final extension = await readExtensionLog();
+      if (extension.trim().isNotEmpty) {
+        buffer
+          ..writeln()
+          ..writeln('==== EXTENSION LOG (ns3-stream) ====')
+          ..writeln(extension.trimRight());
+      }
+      return buffer.toString();
+    }
+    for (final log in logs) {
+      final text = await readExtensionLogFor(log.extension);
+      if (text.trim().isEmpty) continue;
       buffer
         ..writeln()
-        ..writeln('==== EXTENSION LOG (ns3-stream) ====')
-        ..writeln(extension.trimRight());
+        ..writeln('==== EXTENSION LOG (${log.extension}) ====')
+        ..writeln(text.trimRight());
     }
     return buffer.toString();
   }
@@ -248,11 +334,20 @@ class AppLog extends ChangeNotifier {
         if (await backup.exists()) await backup.delete();
         _approxSize = 0;
       }
-      final extensionPath = extensionLogPath;
-      if (extensionPath != null) {
-        final extensionFile = File(extensionPath);
-        if (await extensionFile.exists()) {
-          await extensionFile.writeAsString('');
+      final logs = await listExtensionLogs();
+      if (logs.isEmpty) {
+        final extensionPath = extensionLogPath;
+        if (extensionPath != null) {
+          final extensionFile = File(extensionPath);
+          if (await extensionFile.exists()) {
+            await extensionFile.writeAsString('');
+          }
+        }
+      } else {
+        for (final log in logs) {
+          try {
+            await File(log.path).writeAsString('');
+          } catch (_) {}
         }
       }
     } catch (_) {}
@@ -438,10 +533,10 @@ class _ParsedLine {
   });
 
   LogEntry toEntry() => LogEntry(
-    time: time,
-    level: level,
-    tag: tag,
-    message: message,
-    stack: stackLines.isEmpty ? null : stackLines.join('\n'),
-  );
+        time: time,
+        level: level,
+        tag: tag,
+        message: message,
+        stack: stackLines.isEmpty ? null : stackLines.join('\n'),
+      );
 }

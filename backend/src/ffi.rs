@@ -519,6 +519,22 @@ pub unsafe extern "C" fn ns3_tag_write_audio(args_json: *const c_char) -> *mut c
     }
 }
 
+/// Read embedded audio tags, cover art and lyrics from a local file.
+///
+/// Args: `{path}`.
+///
+/// # Safety
+/// `args_json` must be a valid NUL-terminated UTF-8 JSON string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ns3_tag_read_audio(args_json: *const c_char) -> *mut c_char {
+    unsafe {
+        with_args(args_json, |args| {
+            let path = required_str(args, &["path"])?;
+            crate::tagging::read_tags(Path::new(path))
+        })
+    }
+}
+
 /// Read manifest-validated settings for an installed extension (secrets omitted).
 ///
 /// Args: `{extensionsDir, name, dataRoot}`.
@@ -561,6 +577,66 @@ pub unsafe extern "C" fn ns3_settings_write(args_json: *const c_char) -> *mut c_
             Ok(settings::write_settings_payload(
                 &manifest, &data_dir, overrides,
             )?)
+        })
+    }
+}
+
+/* ==========================================================================
+ * Optional proxy pool FFI (extension `fetch()` only; TLS always verified)
+ * ========================================================================*/
+
+/// Configure the process-wide proxy mode used by extension `fetch()` requests.
+///
+/// Args: `{mode?: "off"|"free"|"custom", customUrl?, country?, directFallback?}`.
+///
+/// # Safety
+/// `args_json` must be a valid NUL-terminated UTF-8 JSON string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ns3_proxy_configure(args_json: *const c_char) -> *mut c_char {
+    unsafe { with_args(args_json, crate::proxy::configure) }
+}
+
+/// Read the current proxy mode, active proxy, and verified pool summary.
+///
+/// # Safety
+/// `args_json` must be a valid NUL-terminated UTF-8 JSON string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ns3_proxy_status(args_json: *const c_char) -> *mut c_char {
+    unsafe { with_args(args_json, |_| Ok(crate::proxy::status())) }
+}
+
+/// Scrape freeproxy sources, verify HTTPS connectivity, and refresh the pool.
+///
+/// Args: `{country?, maxCandidates?}`.
+///
+/// # Safety
+/// `args_json` must be a valid NUL-terminated UTF-8 JSON string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ns3_proxy_refresh(args_json: *const c_char) -> *mut c_char {
+    unsafe {
+        with_args(args_json, |args| {
+            let country = args.get("country").and_then(Value::as_str);
+            let max_candidates = args
+                .get("maxCandidates")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            crate::proxy::refresh_pool(country, max_candidates)
+        })
+    }
+}
+
+/// Test a custom proxy URL (or the currently active proxy) over HTTPS.
+///
+/// Args: `{url?}`.
+///
+/// # Safety
+/// `args_json` must be a valid NUL-terminated UTF-8 JSON string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ns3_proxy_test(args_json: *const c_char) -> *mut c_char {
+    unsafe {
+        with_args(args_json, |args| {
+            let url = optional_str(args, "url");
+            crate::proxy::test_proxy(url)
         })
     }
 }

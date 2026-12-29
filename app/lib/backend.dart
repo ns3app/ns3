@@ -1,3 +1,4 @@
+import 'services/extension_health.dart';
 import 'services/extension_manager.dart';
 import 'services/provider_router.dart';
 
@@ -92,6 +93,22 @@ class BackendClient {
   }
 
   ProviderRouter get providerRouter => manager.providerRouter;
+
+  ExtensionHealthReport get healthReport => buildExtensionHealthReport(
+        extensions: manager.extensions,
+        startupErrors: manager.startupErrors,
+        openCircuits: manager.providerRouter.openCircuits(),
+        unsupportedMethodCounts: {
+          for (final info in manager.extensions)
+            info.name:
+                manager.providerRouter.unsupportedMethodCountFor(info.name),
+        },
+      );
+
+  Future<void> retryFailedExtensions() => manager.retryFailedExtensions();
+
+  void resetProviderHealth({String? provider}) =>
+      manager.resetProviderHealth(provider: provider);
 
   Future<dynamic> callProvider(
     String capability,

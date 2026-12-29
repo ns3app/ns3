@@ -26,11 +26,24 @@ ns3/
 │   │   │   ├── provider_router.dart     Capability routing + circuit breaker
 │   │   │   ├── extension_settings.dart  Shared derived extension settings
 │   │   │   ├── downloads_manager.dart   Persistent offline download queue
+│   │   │   ├── download_enrichment.dart Post-download metadata/cover/lyrics/tags
+│   │   │   ├── metadata_service.dart    Multi-provider metadata enrichment + cache
+│   │   │   ├── lyrics_service.dart      TTML/ELRC/LRC lyrics pipeline + cache
+│   │   │   ├── audio_tagger.dart        FFI wrapper for embedded audio tagging
+│   │   │   ├── local_library_service.dart Local scan/index, covers, retagging
+│   │   │   ├── library_dedup.dart       ISRC/metadata duplicate detection
+│   │   │   ├── smart_playlists.dart     Rule evaluator + built-in templates
+│   │   │   ├── library_stats.dart       Listening stats and summaries
+│   │   │   ├── playlist_transfer.dart   JSON/M3U playlist import/export
+│   │   │   ├── backup_service.dart      ns3-backup JSON create/restore
+│   │   │   ├── extension_health.dart    Extension health report builder
+│   │   │   ├── lyric_models.dart         Word/syllable synced lyrics models
 │   │   │   ├── player_controller.dart   Global player + queue + background
-│   │   │   └── library_store.dart       Liked songs, recents, theme
+│   │   │   └── library_store.dart       Liked songs, recents, smart playlists, theme
 │   │   ├── shell/app_shell.dart  Bottom navigation + mini player
 │   │   ├── screens/              Home, Library, Downloads, Search, Settings,
-│   │   │                         Extensions, player, collection, artist
+│   │   │                         Extensions, player, collection, artist,
+│   │   │                         smart playlists, stats, backup/restore, retag
 │   │   └── widgets/              CoverArt, MiniPlayer, ExtensionSettingsForm,
 │   │                             Download actions / offline badges
 │   ├── assets/extensions/        Bundled ns3-stream, ns3-amazon-music,
@@ -48,6 +61,7 @@ ns3/
 │   │   ├── package.rs            .ns3ext validation / installed registry
 │   │   ├── settings.rs           Manifest settings + secrets separation
 │   │   ├── trust.rs              SHA-256 + Ed25519 trust tiers
+│   │   ├── tagging.rs            Embedded FLAC/MP3/M4A/Ogg tags via lofty
 │   │   └── registry.rs           HTTPS registry fetch/cache/install
 │   ├── examples/probe.rs         End-to-end runtime check
 │   └── tests/                    Manifest, package/registry, FFI & runtime tests
@@ -72,6 +86,13 @@ ns3/
 - Persistent offline downloads (P1): queue/pause/resume/retry/cancel/remove/
   clear with progress, storage accounting, localised HLS playback and offline
   library UI integrated into Library, Settings and track menus
+- Rich metadata, lyrics & tagging (P2): multi-provider metadata merge with
+  field provenance, source-scoped persistent caches, enhanced TTML/ELRC/LRC
+  lyrics, `.lrc` sidecars and embedded cover/tags/lyrics on downloaded audio
+- Library tools (P3): MediaStore local scan with embedded tag/cover cache,
+  single-file retagging, ISRC/metadata duplicate cleanup, smart playlists,
+  listening stats, playlist JSON/M3U import-export, JSON backup/restore,
+  extension health diagnostics and per-extension log viewer
 
 ## Extension platform (P0)
 
@@ -154,18 +175,172 @@ ns3/
   “Offline download” source labels, skips redundant temp-cache prefetch for
   completed downloads, and passes provider auth headers to streaming requests.
 
+## Metadata, lyrics & tagging (P2)
+
+- **Rich track metadata:** `Track` carries `albumArtist`, `trackNumber`,
+  `discNumber`, `totalTracks`, `totalDiscs`, `releaseDate`, `genre`, `label`,
+  `composer`, `copyright`, `explicit`, `comment`, `upc`, `appleMusicId`,
+  `previewUrl`, `hiResCover` and field-level `metadataSources`. Extension
+  payloads may use snake_case or camelCase keys; `mergeMissing` never
+  overwrites existing values, and `withMetadataFrom` records provenance only
+  for fields filled by another provider.
+- **Metadata enrichment:** `MetadataService` asks the track's source extension
+  for `getTrack` / `enrichTrack` first, then queries other enabled
+  `metadata_provider` extensions via `searchTracks` (with `customSearch`
+  fallback) and re-fetches matched candidates with `getTrack`. Matching uses an
+  exact case-insensitive ISRC when both sides have one; otherwise normalized
+  title + overlapping artist tokens + duration difference ≤5 s. Optional
+  MusicBrainz fallback is off by default and can be enabled in Settings
+  (“MusicBrainz metadata fallback”). `skipMetadataEnrichment` skips
+  cross-provider and built-in fallbacks while still allowing the source's own
+  hooks; `skipBuiltInFallback` suppresses built-in fallbacks. Results are cached
+  under source-scoped keys (`source|id`) in
+  `<filesDir>/metadata_cache.json`.
+- **Lyrics resolution & cache:** `LyricsService` prefers exact lyrics from the
+  track's own provider (`getLyrics` / `fetchLyrics`), then built-in Zarz
+  (exact `appleMusicId` TTML/ELRC first, then iTunes title/artist lookup),
+  lrc.red (ISRC), LRCLIB and lyrics.ovh; unless `skipBuiltInFallback` is set.
+  Cross-extension lyrics providers and the legacy `getLyrics` chain remain the
+  final fallback. Responses are sniffed and parsed at highest fidelity
+  (TTML word/syllable/background/duet → enhanced LRC → plain), cached by
+  source-scoped key in memory and under `<filesDir>/lyrics_cache/`, with
+  in-flight dedupe and a short negative cache (`invalidateMiss` clears it after
+  metadata enrichment). `toLrc()` preserves enhanced word timings when writing
+  `<audio basename>.lrc` sidecars.
+- **Post-download enrichment:** after a download is atomically finalized,
+  `DownloadEnrichmentPipeline` enriches metadata, fetches lyrics, downloads
+  cover art (`Accept-Encoding: identity`, 16 MiB cap, magic-byte MIME sniffing)
+  to `cover.<ext>`, writes the `.lrc` sidecar, and embeds tags/cover/lyrics
+  into progressive audio files. Each stage is timeout-bounded and best-effort;
+  failures are recorded in `tagError` without failing the download. Enriched
+  track fields, `tagged` / `embeddedCover` / `embeddedLyrics`, `coverFile` and
+  `lyricsFile` are persisted in `downloads.json`; full directory bytes
+  (audio + cover + sidecar) are counted for storage accounting. HLS downloads
+  skip embedded tagging but keep metadata, cover and `.lrc` sidecar.
+- **Embedded tagging (`lofty`):** Rust stateless FFI `ns3_tag_write_audio`
+  accepts `{path, track, coverPath?, coverBase64?, coverMime?, lyrics?}` and
+  writes FLAC/VorbisComments, MP3/ID3v2, M4A/MP4 `ilst` and Ogg/Opus tags.
+  Cover MIME is sniffed from bytes (PNG/JPEG/GIF/BMP/TIFF) with fallback to
+  `coverMime`; synced lyrics use `UnsyncLyrics` for ID3v2 and `Lyrics` for
+  other tag formats. Every write copies to a sibling
+  `.<name>.ns3tag-<pid>-<counter>.tmp` staging file, writes via
+  `TaggedFile::save_to_path`, re-reads to verify title/cover, and atomically
+  renames over the target; failures remove the temp file and leave the
+  original download untouched. The Dart wrapper runs the FFI call in a
+  short-lived isolate.
+- **UI:** Song details show rich metadata, field-level provenance, metadata
+  refresh, and offline tag/cover/lyrics status. Settings exposes the
+  MusicBrainz fallback switch.
+- **Extension contract:** providers can supply rich fields from `getTrack` /
+  `enrichTrack` / `searchTracks`, and lyrics via `getLyrics` or `fetchLyrics`
+  returning `{success, lyrics, source}`. The bundled `ns3-source` extension
+  demonstrates these hooks (`getTrack`, `enrichTrack`, `fetchLyrics`).
+- **Known gaps:** embedded tags are only written for progressive formats
+  supported by `lofty` (FLAC/MP3/M4A/Ogg/Opus); HLS and unsupported containers
+  fall back to metadata + cover + `.lrc` sidecar. Local-library single-file
+  retagging is covered in P3; batch backfills are still not included.
+
+## Library tools (P3)
+
+- **Local scan & index:** `LocalLibraryService` scans Android MediaStore audio
+  rows (`MainActivity.listDeviceAudio`; `file_path`, display name, size, MIME,
+  genre, track/disc/year/composer/date fields, with API-30-guarded ISRC,
+  album-artist, disc-number and track-total columns and seconds→milliseconds
+  date conversion). Each readable file is enriched through the Rust `lofty`
+  reader FFI `ns3_tag_read_audio` (`AudioTagger.readTags`), filling rich
+  metadata, duration, bitrate/sample-rate/bit-depth/channels, embedded lyrics
+  and cover bytes. Covers are magic-byte sniffed (PNG/JPEG/GIF/BMP/TIFF),
+  cached under `<filesDir>/local_covers/` and referenced with `file://` URIs.
+  The index persists atomically to `<filesDir>/local_library.json`; unchanged
+  rows (same path/size/modified time and no prior error) are reused on
+  incremental scans, while `forceTags` re-reads tags. Tag read failures keep
+  the MediaStore metadata and record a per-file `tagError` instead of dropping
+  the file. Local tracks use `source: 'local'`, `id: 'local:<contentUri>'` and
+  `filePath`.
+- **Device files UI:** Library → Device files scans with progress, shows local
+  covers, rescans/re-reads tags, opens track actions (Edit tags, Refresh tags,
+  Add to playlist, Play next), supports long-press tag editing and duplicate
+  cleanup, and keeps `LibraryStore` copies updated after edits.
+- **Duplicate cleanup (non-destructive):** `LibraryDedupService` groups items
+  by exact normalized ISRC (case/separator-insensitive) first, then normalized
+  title + primary artist + duration difference ≤5 s (or matching album when
+  durations are missing), using union-find for transitive links. The UI
+  recommends the richest keeper (ISRC, cover, local path, album, duration, rich
+  metadata) and removes only library references via
+  `LibraryStore.removeTracks`; audio files are never deleted.
+- **Smart playlists:** `SmartPlaylist` / `SmartPlaylistRule` persist rules,
+  match-all/any mode, sorting, direction and limit (1–1000). The pure evaluator
+  supports text operators (`contains`, `not_contains`, `equals`, `starts_with`,
+  `ends_with`, `matches`, empty checks), boolean flags (liked, downloaded,
+  local, explicit), numeric stats (play/completed/skip counts, duration,
+  release year) and day rules (`within`, `older_than`, `never`, `played`) in
+  camelCase or snake_case field names. Eight built-in templates ship
+  (Recently played, Most played, Never played, Forgotten favourites,
+  Downloaded, Local files, Clean versions, Short songs); evaluation runs at
+  render time against current library/download/local/play-stat state.
+- **Listening stats:** `LibraryStats.compute` aggregates library/liked/local/
+  downloaded counts, playlist/smart-playlist counts, total/completed plays,
+  skips, unique played tracks, listening time, completion rate, top tracks,
+  top artists (featured-artist aware), deduped genre counts and recent tracks;
+  Library → Listening stats renders these summaries.
+- **Playlist import/export:** `PlaylistTransferService` exports an NS3 JSON
+  envelope or M3U/M3U8 with `#EXTINF` plus base64url `#NS3TRACK:` metadata
+  lines under `<filesDir>/exports/playlists/` (atomic writes). Import parses
+  NS3 JSON, raw track lists, M3U/M3U8 (`#PLAYLIST`, `#EXTINF`, `#NS3TRACK:`,
+  `ns3://source/id`, local paths and `file://` URIs), matches known library
+  tracks by id/source, path or normalized title-artist-duration, generates
+  synthetic ids for unmatched imports and reports resolved/unresolved counts
+  and malformed-line warnings. Playlist screens expose Import and Export
+  actions; text can be copied via clipboard.
+- **Backup & restore:** `BackupService` writes `ns3-backup` version 1 JSON
+  under `<filesDir>/backups/` and supports copy/paste restore with merge or
+  replace modes. Backups include library data (liked, recents, playlists,
+  smart playlists, play stats, preferences), offline download metadata, the
+  local scan index and non-secret `extension-data/<name>/settings.json`.
+  Audio files, cached covers, `secrets.json` and logs are excluded. Restored
+  downloads go through `DownloadsManager.restoreBackupEntries`, which pauses
+  restored `queued`/`downloading` entries so no network transfer starts
+  unexpectedly; merged settings keep existing keys while backup keys win.
+- **Extension health & logs:** `BackendClient.healthReport` combines extension
+  enabled/loaded state, startup errors, open provider circuits
+  (`ProviderRouter.openCircuits`) and per-extension unsupported-method counts
+  into healthy/degraded/disabled/failed entries with actionable details.
+  Extensions screen shows the health card with Retry failed and Reset circuits
+  actions. `AppLog` discovers every `extension-data/*/ns3.log`, reads bounded
+  tails per extension, exports combined app + extension logs and clears them;
+  the Logs screen uses dynamic per-extension tabs.
+- **Local retagging:** `LocalLibraryService.retagFile` writes edited metadata,
+  lyrics and the existing/new cover through `AudioTagger.writeTags` (Rust
+  `ns3_tag_write_audio` temp-stage/verify/atomic-rename path), re-reads tags to
+  refresh the local index and updates persisted library copies with
+  `LibraryStore.updateTrack(overwrite: true)`. Single-file editing is exposed
+  from Device files and local song details. Android scoped-storage denials are
+  surfaced with a clear error dialog, leaving playback/index metadata intact.
+
 ## Tests
 
 - `cd backend && cargo test` — manifest/settings/secrets, package format & trust
   tiers, registry fetch/cache/install (redirects, size cap, signed entries,
   by-id install, FFI envelopes), async Promise bridge, cancelable downloads,
-  redirect allowlist and symlink sandbox.
-- `cd app && flutter test` — model header parsing plus `DownloadsManager`
-  tests: progressive persistence, provider headers & identity encoding,
-  same/cross-origin redirect header stripping, redirect limits/scheme guard,
-  HLS variant selection + local playlist/key/map/segment rewriting + missing
-  segment invalidation, DRM/DASH rejection, pause/resume, retry/remove/clear,
-  load repair, batch dedupe/concurrency and source-scoped cache keys.
+  redirect allowlist and symlink sandbox, and `lofty` tagging read/write unit
+  tests plus `ns3_tag_write_audio` / `ns3_tag_read_audio` FFI envelope tests
+  (success, round-trip, temp cleanup, error envelopes).
+- `cd app && flutter test` — model JSON/merge/provenance, metadata enrichment
+  (source hooks, cross-provider match rules, skip flags, MusicBrainz opt-in,
+  source-scoped cache/disk reload), lyrics pipeline (source provider, enhanced
+  word-timing `.lrc`, disk cache, sidecar, fallbacks), download enrichment
+  pipeline (cover sniffing/HTTP headers, sidecar, embedded tag result, HLS and
+  cancellation/error isolation), post-processing persistence/accounting, plus
+  the P1 `DownloadsManager` suite (progressive persistence, provider headers &
+  identity encoding, redirect header stripping/limits/scheme guard, HLS
+  localisation, DRM/DASH rejection, pause/resume, retry/remove/clear, repair,
+  batch dedupe/concurrency and source-scoped keys), plus the P3 library-tools
+  suite (local scan/tag merge/cover cache/incremental reuse/retag/import-export,
+  duplicate grouping and keeper scoring, smart-playlist operators/sorting/
+  templates, library stats, playlist JSON/M3U round-trip and file exports,
+  backup merge/replace and offline entry restore, smart-playlist store CRUD,
+  extension health/circuit diagnostics and multi-extension log discovery/
+  export/clear).
 - `tools/ffi_smoke` Dart checks (commands below) — legacy ABI, capability router
   (ordering, fallback, circuit breaker, source tagging), and multi-extension
   manager (isolates, settings/secrets, enable/disable, local/registry install,
@@ -195,8 +370,21 @@ ns3/
    play karta hai.
 6. Offline download par `DownloadsManager` wahi stream resolve karke file(s)
    app-private `downloads/` me save karta hai; HLS playlist/segments localise
-   hote hain. Playback par offline copy ko cache/network se pehle prefer kiya
-   jata hai, isliye downloaded songs bina internet ke chalte hain.
+   hote hain. Download complete hone par metadata enrich hota hai, cover aur
+   `.lrc` sidecar save hote hain, aur progressive FLAC/MP3/M4A/Ogg file me
+   `lofty` se tags/cover/lyrics embed kiye jaate hain. Playback par offline copy
+   ko cache/network se pehle prefer kiya jata hai, isliye downloaded songs bina
+   internet ke chalte hain.
+7. Playback ke waqt metadata source provider se enrich hota hai (phir baaki
+   metadata providers / optional MusicBrainz), aur lyrics source provider,
+   Zarz (exact Apple Music id TTML/ELRC), lrc.red, LRCLIB aur lyrics.ovh ke
+   cascade se source-scoped cache me resolve hote hain.
+8. Library tools local MediaStore scan ko Rust `lofty` tag reader se enrich
+   karke `local_library.json` me index karte hain; smart playlists rules render
+   time par current library/download/local/play stats ke against evaluate hote
+   hain, aur playlist/backup export-import app-private JSON/M3U files +
+   clipboard ke through hota hai. Extension health provider circuit state,
+   startup errors aur per-extension `ns3.log` diagnostics ko combine karta hai.
 
 ## Build (Rust backend)
 
@@ -285,8 +473,25 @@ Notes:
   background download service nahi); app restart par interrupted entries queued
   ho kar attach par dobara start ho jaati hain. Pause/resume current track ko
   scratch se restart karta hai (byte-range partial resume nahi).
-- P1 ke baad P2 (metadata enrichment/lyrics) aur P3 (library tools) pending
-  hain.
+- Embedded tagging sirf progressive formats (FLAC/MP3/M4A/Ogg/Opus) ke liye
+  hai; HLS downloads aur unsupported containers metadata + cover + `.lrc`
+  sidecar par depend karte hain (embedded tags nahi). Local library ke liye
+  single-file retagging available hai, lekin bulk/batch tag backfill abhi nahi
+  hai.
+- Android scoped storage (Android 11+) app-private folders ke bahar audio
+  files me tag write block kar sakta hai; aise cases me ns3 clear error dikhata
+  hai aur metadata/playback unchanged rehta hai.
+- Duplicate cleanup non-destructive hai: sirf library references remove hote
+  hain, original audio files delete nahi hote.
+- Backup/restore JSON metadata-only hai (audio files, covers, extension
+  secrets aur logs excluded); restore ke baad missing offline audio files load
+  par failed mark hote hain, aur restored active downloads pause state me aate
+  hain. Playlist/backup import-export clipboard + app-private directories use
+  karta hai (Android file picker/share sheet plugin abhi nahi hai).
+- MusicBrainz fallback default off hai aur simple title/artist query use karta
+  hai; fuzzy matching ke liye extension metadata providers best hain.
+- P0–P3 complete hain; Keystore encryption aur qobuz-web/signedSession@3
+  compatibility future work hai.
 - Unsupported `requiredRuntimeFeatures` load par clear error dete hain; legacy
   `qobuz-web` / `signedSession@3` compatibility abhi defer hai.
 - `ffmpeg` post-processing is build me stub hai.

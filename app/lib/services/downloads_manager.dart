@@ -1147,6 +1147,47 @@ class DownloadsManager extends ChangeNotifier {
     );
   }
 
+  /// Restore offline entries from a backup payload. Active states are paused
+  /// so a restored backup never unexpectedly starts network transfers.
+  Future<int> restoreBackupEntries(
+    List<dynamic> rawEntries, {
+    bool merge = false,
+  }) async {
+    await init();
+    final incoming = <String, DownloadEntry>{};
+    for (final raw in rawEntries) {
+      if (raw is! Map) continue;
+      try {
+        final entry = DownloadEntry.fromJson(Map<String, dynamic>.from(raw));
+        if (entry.track.id.isEmpty) continue;
+        final paused = entry.status == DownloadStatus.downloading ||
+            entry.status == DownloadStatus.queued;
+        incoming[entry.key] = paused
+            ? entry.copyWith(
+                status: DownloadStatus.paused,
+                progress: 0,
+                bytes: 0,
+                totalBytes: null,
+                error: '',
+                updatedAtMs: _now().millisecondsSinceEpoch,
+              )
+            : entry;
+      } catch (_) {}
+    }
+    if (merge) {
+      for (final entry in incoming.entries) {
+        _entries.putIfAbsent(entry.key, () => entry.value);
+      }
+    } else {
+      _entries
+        ..clear()
+        ..addAll(incoming);
+    }
+    await _save();
+    if (!_disposed) notifyListeners();
+    return _entries.length;
+  }
+
   Future<void> _save() {
     final snapshot =
         _entries.values.map((entry) => entry.toJson()).toList(growable: false);

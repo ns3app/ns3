@@ -6,8 +6,8 @@ import 'models.dart';
 import 'player/player_sheet_controller.dart';
 import 'services/player_controller.dart';
 
-/// Starts playback through the app-wide player and expands the persistent
-/// overlay player sheet (no Navigator push / PageRouteBuilder).
+/// Starts playback through the app-wide player. Keeps the user on the current
+/// screen with playback in the Mini Player unless [openPlayer] is `true`.
 Future<void> playTrack(
   BuildContext context,
   Track track, {
@@ -15,7 +15,7 @@ Future<void> playTrack(
   int? index,
   String? contextLabel,
   bool startRadio = false,
-  bool openPlayer = true,
+  bool openPlayer = false,
 }) {
   unawaited(
     PlayerController.instance.playTrack(

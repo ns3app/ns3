@@ -120,8 +120,7 @@ class ExtensionInfo {
     return value is Map ? Map<String, dynamic>.from(value) : const {};
   }
 
-  bool get searchBehaviorEnabled =>
-      searchBehavior['enabled'] != false;
+  bool get searchBehaviorEnabled => searchBehavior['enabled'] != false;
 
   bool get isPrimarySearch => searchBehavior['primary'] == true;
 
@@ -419,6 +418,24 @@ class ExtensionManager {
 
   String _recordKey(Map<String, dynamic> record) =>
       '${record['version'] ?? ''}@${record['sha256'] ?? ''}';
+
+  /// Retry loading extensions that previously failed and reset breaker state.
+  Future<void> retryFailedExtensions() async {
+    _loadErrors.clear();
+    _failedKeys.clear();
+    _providerRouter.resetAll();
+    await _reconcileSessions(retryFailed: true);
+  }
+
+  /// Reset circuit breakers and unsupported-method cache for one provider or
+  /// for every provider.
+  void resetProviderHealth({String? provider}) {
+    if (provider == null || provider.isEmpty) {
+      _providerRouter.resetAll();
+    } else {
+      _providerRouter.resetProvider(provider);
+    }
+  }
 
   Future<void> _reconcileSessions({bool retryFailed = false}) {
     final next = _reconcileTail.then(
@@ -1034,6 +1051,15 @@ class ExtensionManager {
     );
     return library;
   }
+
+  dynamic callStateless(String symbol, Map<String, dynamic> args) =>
+      _callStateless(symbol, args);
+
+  Future<dynamic> callStatelessIsolate(
+    String symbol,
+    Map<String, dynamic> args,
+  ) =>
+      _callStatelessIsolate(symbol, args);
 
   dynamic _callStateless(String symbol, Map<String, dynamic> args) {
     final library = _openLibrary();

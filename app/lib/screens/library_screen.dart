@@ -11,10 +11,14 @@ import '../services/player_controller.dart';
 import '../widgets/common.dart';
 import '../widgets/cover_art.dart';
 import '../widgets/download_actions.dart';
+import '../widgets/frosted_popup.dart';
 import '../widgets/playing_bars.dart';
 import '../widgets/track_menu.dart';
 import 'downloads_screen.dart';
 import 'library_detail_screens.dart';
+import 'library_tools_screens.dart';
+import 'listening_rewind_screen.dart';
+import 'smart_playlist_screens.dart';
 
 /// Apple Music-inspired Library tab:
 /// 1. Songs (liked + playlist-added)
@@ -39,7 +43,7 @@ class LibraryScreen extends StatefulWidget {
   State<LibraryScreen> createState() => _LibraryScreenState();
 }
 
-class _LibraryScreenState extends State<LibraryScreen> with MornyeHeaderScroll {
+class _LibraryScreenState extends State<LibraryScreen> with CollapsingHeaderScroll {
   bool _onScroll(ScrollNotification notification) =>
       onHeaderScroll(notification);
 
@@ -49,7 +53,7 @@ class _LibraryScreenState extends State<LibraryScreen> with MornyeHeaderScroll {
     List<Track> queue,
     int index,
   ) {
-    showModalBottomSheet<void>(
+    showFrostedPopup<void>(
       context: context,
       builder: (sheetCtx) {
         final liked = LibraryStore.instance.isLiked(track.id);
@@ -178,7 +182,7 @@ class _LibraryScreenState extends State<LibraryScreen> with MornyeHeaderScroll {
         final mediaPadding = MediaQuery.viewPaddingOf(context);
         final bottomClearance =
             math.max(mediaPadding.top + 56.0, mediaPadding.bottom + 56.0) +
-                68 +
+                74 +
                 28;
 
         return NotificationListener<ScrollNotification>(
@@ -197,6 +201,10 @@ class _LibraryScreenState extends State<LibraryScreen> with MornyeHeaderScroll {
                     bottomClearance,
                   ),
                   children: [
+                    // Seasonal Rewind banner (monthly or Dec yearly).
+                    const ListeningRewindBanner(
+                      margin: EdgeInsets.fromLTRB(20, 0, 20, 12),
+                    ),
                     // Apple Music-style category list (file-list style).
                     _LibraryCategoryRow(
                       icon: Icons.music_note_rounded,
@@ -240,6 +248,27 @@ class _LibraryScreenState extends State<LibraryScreen> with MornyeHeaderScroll {
                         MaterialPageRoute(
                           builder: (_) =>
                               LibraryPlaylistsScreen(backend: widget.backend),
+                        ),
+                      ),
+                    ),
+                    const _CategoryDivider(),
+                    _LibraryCategoryRow(
+                      icon: Icons.auto_awesome_rounded,
+                      label: 'Smart playlists',
+                      count: store.smartPlaylists.length,
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => const SmartPlaylistsScreen(),
+                        ),
+                      ),
+                    ),
+                    const _CategoryDivider(),
+                    _LibraryCategoryRow(
+                      icon: Icons.insights_rounded,
+                      label: 'Listening stats',
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => const ListeningStatsScreen(),
                         ),
                       ),
                     ),

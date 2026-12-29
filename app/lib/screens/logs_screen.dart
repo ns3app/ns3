@@ -3,7 +3,7 @@ import 'package:flutter/services.dart';
 
 import '../services/app_log.dart';
 
-/// In-app diagnostic log viewer (app log + extension log).
+/// In-app diagnostic log viewer (app log + per-extension logs).
 class LogsScreen extends StatefulWidget {
   const LogsScreen({super.key});
 
@@ -11,25 +11,51 @@ class LogsScreen extends StatefulWidget {
   State<LogsScreen> createState() => _LogsScreenState();
 }
 
-class _LogsScreenState extends State<LogsScreen> {
-  String _extensionLog = '';
-  bool _loadingExtension = true;
+class _LogsScreenState extends State<LogsScreen> with TickerProviderStateMixin {
+  TabController? _tabs;
+  List<ExtensionLogInfo> _extensionLogs = const [];
+  final Map<String, String> _extensionTexts = {};
+  bool _loadingLogs = true;
   bool _problemsOnly = false;
 
   @override
   void initState() {
     super.initState();
-    _loadExtensionLog();
+    _loadLogs();
   }
 
-  Future<void> _loadExtensionLog() async {
-    if (mounted) setState(() => _loadingExtension = true);
-    final text = await AppLog.instance.readExtensionLog();
+  @override
+  void dispose() {
+    _tabs?.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadLogs() async {
+    if (mounted) setState(() => _loadingLogs = true);
+    final logs = await AppLog.instance.listExtensionLogs();
+    final texts = <String, String>{};
+    for (final log in logs) {
+      texts[log.extension] = await AppLog.instance.readExtensionLogFor(
+        log.extension,
+      );
+    }
     if (!mounted) return;
     setState(() {
-      _extensionLog = text;
-      _loadingExtension = false;
+      _extensionLogs = logs;
+      _extensionTexts
+        ..clear()
+        ..addAll(texts);
+      _loadingLogs = false;
+      _syncTabController();
     });
+  }
+
+  void _syncTabController() {
+    final count = _extensionLogs.isEmpty ? 2 : 1 + _extensionLogs.length;
+    if (_tabs?.length != count) {
+      _tabs?.dispose();
+      _tabs = TabController(length: count, vsync: this);
+    }
   }
 
   Future<void> _copyAll() async {
@@ -47,7 +73,7 @@ class _LogsScreenState extends State<LogsScreen> {
       builder: (context) => AlertDialog(
         title: const Text('Clear logs?'),
         content: const Text(
-          'Both app and extension logs will be permanently deleted.',
+          'App and all extension logs will be permanently deleted.',
         ),
         actions: [
           TextButton(
@@ -63,7 +89,7 @@ class _LogsScreenState extends State<LogsScreen> {
     );
     if (confirmed != true) return;
     await AppLog.instance.clear();
-    await _loadExtensionLog();
+    await _loadLogs();
     if (!mounted) return;
     ScaffoldMessenger.of(context)
         .showSnackBar(const SnackBar(content: Text('Logs cleared')));
@@ -73,55 +99,65 @@ class _LogsScreenState extends State<LogsScreen> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    return DefaultTabController(
-      length: 2,
-      child: Scaffold(
-        appBar: AppBar(
-          title: const Text('Logs'),
-          actions: [
-            IconButton(
-              tooltip: 'Refresh',
-              onPressed: _loadExtensionLog,
-              icon: const Icon(Icons.refresh),
-            ),
-            IconButton(
-              tooltip: 'Copy all logs',
-              onPressed: _copyAll,
-              icon: const Icon(Icons.copy_all_outlined),
-            ),
-            IconButton(
-              tooltip: 'Clear logs',
-              onPressed: _clearLogs,
-              icon: const Icon(Icons.delete_sweep_outlined),
-            ),
-          ],
-          bottom: PreferredSize(
-            preferredSize: const Size.fromHeight(54),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-              child: Container(
-                padding: const EdgeInsets.all(4),
-                decoration: BoxDecoration(
-                  color: scheme.surfaceContainerHigh,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: const TabBar(
-                  dividerHeight: 0,
-                  splashFactory: NoSplash.splashFactory,
-                  splashBorderRadius: BorderRadius.all(Radius.circular(999)),
-                  tabs: [
-                    Tab(height: 36, text: 'App'),
-                    Tab(height: 36, text: 'Extension'),
-                  ],
-                ),
+    _syncTabController();
+    final tabs = <Tab>[
+      const Tab(height: 36, text: 'App'),
+      if (_extensionLogs.isEmpty)
+        const Tab(height: 36, text: 'Extension')
+      else
+        for (final log in _extensionLogs) Tab(height: 36, text: log.extension),
+    ];
+    final views = <Widget>[
+      _buildAppTab(theme),
+      if (_extensionLogs.isEmpty)
+        _buildExtensionPlaceholder(theme)
+      else
+        for (final log in _extensionLogs) _buildExtensionLog(theme, log),
+    ];
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Logs'),
+        actions: [
+          IconButton(
+            tooltip: 'Refresh',
+            onPressed: _loadLogs,
+            icon: const Icon(Icons.refresh),
+          ),
+          IconButton(
+            tooltip: 'Copy all logs',
+            onPressed: _copyAll,
+            icon: const Icon(Icons.copy_all_outlined),
+          ),
+          IconButton(
+            tooltip: 'Clear logs',
+            onPressed: _clearLogs,
+            icon: const Icon(Icons.delete_sweep_outlined),
+          ),
+        ],
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(54),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Container(
+              height: 44,
+              decoration: BoxDecoration(
+                color: scheme.surfaceContainerHigh,
+                borderRadius: BorderRadius.circular(999),
+              ),
+              child: TabBar(
+                controller: _tabs,
+                isScrollable: _extensionLogs.length > 1,
+                dividerHeight: 0,
+                splashFactory: NoSplash.splashFactory,
+                splashBorderRadius:
+                    const BorderRadius.all(Radius.circular(999)),
+                tabs: tabs,
               ),
             ),
           ),
         ),
-        body: TabBarView(
-          children: [_buildAppTab(theme), _buildExtensionTab(theme)],
-        ),
       ),
+      body: TabBarView(controller: _tabs, children: views),
     );
   }
 
@@ -132,11 +168,10 @@ class _LogsScreenState extends State<LogsScreen> {
         final log = AppLog.instance;
         final entries = _problemsOnly
             ? log.entries
-                  .where((entry) => entry.isWarn || entry.isError)
-                  .toList()
+                .where((entry) => entry.isWarn || entry.isError)
+                .toList()
             : log.entries;
-        final summary =
-            '${entries.length} entries'
+        final summary = '${entries.length} entries'
             '${log.dropped > 0 ? ' • ${log.dropped} older dropped' : ''}';
 
         return Column(
@@ -207,19 +242,40 @@ class _LogsScreenState extends State<LogsScreen> {
     );
   }
 
-  Widget _buildExtensionTab(ThemeData theme) {
-    if (_loadingExtension) {
+  Widget _buildExtensionPlaceholder(ThemeData theme) {
+    if (_loadingLogs) {
       return const Center(child: CircularProgressIndicator());
     }
-    final text = _extensionLog.trim();
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(32),
+        child: Text(
+          'No extension log files yet.\n\n'
+          'Turn on "Detailed extension logging" in Settings → Diagnostics, then '
+          'try playback/search again. Warnings and errors are always recorded.',
+          textAlign: TextAlign.center,
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+            height: 1.4,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildExtensionLog(ThemeData theme, ExtensionLogInfo log) {
+    if (_loadingLogs) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    final text = (_extensionTexts[log.extension] ?? '').trim();
     if (text.isEmpty) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(32),
           child: Text(
-            'The extension log is empty.\n\n'
-            'Turn on "Detailed extension logging" in Settings → Diagnostics, then '
-            'try playback/search again. Warnings and errors are always recorded.',
+            '${log.extension} has no log entries yet.\n\n'
+            'Turn on "Detailed extension logging" in Settings → Diagnostics, '
+            'then use the extension again.',
             textAlign: TextAlign.center,
             style: theme.textTheme.bodyMedium?.copyWith(
               color: theme.colorScheme.onSurfaceVariant,
@@ -235,7 +291,7 @@ class _LogsScreenState extends State<LogsScreen> {
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
           child: Text(
-            AppLog.instance.extensionLogPath ?? 'ns3-stream/ns3.log',
+            log.path,
             style: theme.textTheme.bodySmall?.copyWith(
               color: theme.colorScheme.onSurfaceVariant,
             ),
@@ -278,10 +334,10 @@ class _LogLine extends StatelessWidget {
     final color = entry.isError
         ? scheme.error
         : entry.isWarn
-        ? scheme.tertiary
-        : entry.level == 'debug'
-        ? scheme.onSurfaceVariant
-        : scheme.onSurface;
+            ? scheme.tertiary
+            : entry.level == 'debug'
+                ? scheme.onSurfaceVariant
+                : scheme.onSurface;
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 6, 16, 6),
       child: SelectableText(

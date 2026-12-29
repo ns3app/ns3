@@ -10,6 +10,7 @@ import '../services/library_store.dart';
 import '../services/player_controller.dart';
 import 'cover_art.dart';
 import 'download_actions.dart';
+import 'frosted_popup.dart';
 import 'lyrics_sheet.dart';
 import 'song_details_sheet.dart';
 
@@ -88,7 +89,7 @@ Future<void> showRenamePlaylistDialog(
 /// Opens a bottom sheet to add [track] to an existing or newly created playlist.
 Future<void> showAddToPlaylistSheet(BuildContext context, Track track) async {
   final messenger = ScaffoldMessenger.maybeOf(context);
-  await showModalBottomSheet<void>(
+  await showFrostedPopup<void>(
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
@@ -255,77 +256,84 @@ class TrackMenuButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return PopupMenuButton<String>(
-      tooltip: 'Options',
-      icon: const Icon(Icons.more_vert_rounded),
-      onSelected: (action) => _handle(context, action),
-      itemBuilder: (context) {
-        final liked = LibraryStore.instance.isLiked(track.id);
-        final disliked = LibraryStore.instance.isDisliked(track.id);
-        final downloadEntry = track.id.startsWith('local:')
-            ? null
-            : DownloadsManager.instance.entryForTrack(track);
-        return [
-          PopupMenuItem(
-            value: 'play',
-            child: _entry(Icons.play_arrow_rounded, 'Play'),
-          ),
-          PopupMenuItem(
-            value: 'next',
-            child: _entry(Icons.queue_play_next_rounded, 'Play next'),
-          ),
-          PopupMenuItem(
-            value: 'queue',
-            child: _entry(Icons.queue_music_rounded, 'Add to queue'),
-          ),
-          PopupMenuItem(
-            value: 'playlist',
-            child: _entry(Icons.playlist_add_rounded, 'Add to playlist'),
-          ),
-          if (!track.id.startsWith('local:'))
-            PopupMenuItem(
-              value: 'download',
-              child: _entry(
-                downloadActionIcon(downloadEntry),
-                downloadActionLabel(downloadEntry),
+    return Builder(
+      builder: (btnCtx) => IconButton(
+        tooltip: 'Options',
+        icon: const Icon(Icons.more_vert_rounded),
+        onPressed: () async {
+          final liked = LibraryStore.instance.isLiked(track.id);
+          final disliked = LibraryStore.instance.isDisliked(track.id);
+          final downloadEntry = track.id.startsWith('local:')
+              ? null
+              : DownloadsManager.instance.entryForTrack(track);
+          final action = await showFrostedMenuPopup<String>(
+            context: context,
+            anchorContext: btnCtx,
+            items: [
+              const FrostedMenuItem(
+                value: 'play',
+                icon: Icons.play_arrow_rounded,
+                label: 'Play',
               ),
-            ),
-          PopupMenuItem(
-            value: 'like',
-            child: _entry(
-              liked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
-              liked ? 'Remove from liked' : 'Add to liked',
-            ),
-          ),
-          PopupMenuItem(
-            value: 'not_interested',
-            child: _entry(
-              disliked
-                  ? Icons.thumb_down_alt_rounded
-                  : Icons.thumb_down_off_alt_rounded,
-              disliked ? 'Undo not interested' : 'Not interested',
-            ),
-          ),
-          PopupMenuItem(
-            value: 'lyrics',
-            child: _entry(Icons.lyrics_outlined, 'Lyrics'),
-          ),
-          PopupMenuItem(
-            value: 'details',
-            child: _entry(Icons.info_outline_rounded, 'Song details'),
-          ),
-          PopupMenuItem(
-            value: 'copy',
-            child: _entry(Icons.copy_rounded, 'Copy song info'),
-          ),
-        ];
-      },
+              const FrostedMenuItem(
+                value: 'next',
+                icon: Icons.queue_play_next_rounded,
+                label: 'Play next',
+              ),
+              const FrostedMenuItem(
+                value: 'queue',
+                icon: Icons.queue_music_rounded,
+                label: 'Add to queue',
+              ),
+              const FrostedMenuItem(
+                value: 'playlist',
+                icon: Icons.playlist_add_rounded,
+                label: 'Add to playlist',
+              ),
+              if (!track.id.startsWith('local:'))
+                FrostedMenuItem(
+                  value: 'download',
+                  icon: downloadActionIcon(downloadEntry),
+                  label: downloadActionLabel(downloadEntry),
+                ),
+              FrostedMenuItem(
+                value: 'like',
+                icon: liked
+                    ? Icons.favorite_rounded
+                    : Icons.favorite_border_rounded,
+                label: liked ? 'Remove from liked' : 'Add to liked',
+              ),
+              FrostedMenuItem(
+                value: 'not_interested',
+                icon: disliked
+                    ? Icons.thumb_down_alt_rounded
+                    : Icons.thumb_down_off_alt_rounded,
+                label: disliked ? 'Undo not interested' : 'Not interested',
+              ),
+              const FrostedMenuItem(
+                value: 'lyrics',
+                icon: Icons.lyrics_outlined,
+                label: 'Lyrics',
+              ),
+              const FrostedMenuItem(
+                value: 'details',
+                icon: Icons.info_outline_rounded,
+                label: 'Song details',
+              ),
+              const FrostedMenuItem(
+                value: 'copy',
+                icon: Icons.copy_rounded,
+                label: 'Copy song info',
+              ),
+            ],
+          );
+          if (action != null && context.mounted) {
+            await _handle(context, action);
+          }
+        },
+      ),
     );
   }
-
-  Widget _entry(IconData icon, String text) => Row(
-        children: [Icon(icon, size: 20), const SizedBox(width: 12), Text(text)],
-      );
 
   Future<void> _handle(BuildContext context, String action) async {
     final messenger = ScaffoldMessenger.maybeOf(context);

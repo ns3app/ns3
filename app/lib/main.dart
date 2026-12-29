@@ -8,12 +8,15 @@ import 'package:flutter/services.dart';
 
 import 'backend.dart';
 import 'paths.dart';
+import 'routes/page_transitions.dart';
 import 'screens/logs_screen.dart';
 import 'services/app_log.dart';
 import 'services/audio_handler.dart';
 import 'services/extension_settings.dart';
 import 'services/library_store.dart';
 import 'services/player_controller.dart';
+import 'services/proxy_service.dart';
+import 'services/user_profile_store.dart';
 import 'shell/app_shell.dart';
 import 'widgets/common.dart';
 
@@ -117,6 +120,7 @@ Future<BackendClient> bootBackend() async {
 
     final client = BackendClient.fromManager(created);
     await ExtensionSettings.instance.load(client);
+    await ProxyService.instance.syncFromStore(client);
 
     final loadedCount = created.extensions.where((info) => info.loaded).length;
     AppLog.instance.info(
@@ -181,6 +185,7 @@ Future<void> _bootstrap() async {
 
   try {
     await LibraryStore.instance.load();
+    await UserProfileStore.instance.load();
     PlayerController.instance.loadPreferences();
     AppLog.instance.info('app', 'library loaded');
   } catch (error, stack) {
@@ -224,10 +229,20 @@ ThemeData ns3Theme(
         )
       : baseScheme;
 
+  const appFont = 'Inter';
+  const appFontFallback = <String>['Noto Sans Arabic'];
+
   return ThemeData(
     useMaterial3: true,
+    fontFamily: appFont,
+    fontFamilyFallback: appFontFallback,
     colorScheme: scheme,
     scaffoldBackgroundColor: scheme.surface,
+    pageTransitionsTheme: appPageTransitionsTheme,
+    splashFactory: NoSplash.splashFactory,
+    splashColor: Colors.transparent,
+    highlightColor: Colors.transparent,
+    hoverColor: Colors.transparent,
     appBarTheme: AppBarTheme(
       backgroundColor: scheme.surface,
       foregroundColor: scheme.onSurface,
@@ -235,6 +250,8 @@ ThemeData ns3Theme(
       scrolledUnderElevation: 0,
       centerTitle: false,
       titleTextStyle: TextStyle(
+        fontFamily: appFont,
+        fontFamilyFallback: appFontFallback,
         color: scheme.onSurface,
         fontSize: 22,
         fontWeight: FontWeight.w800,
@@ -269,6 +286,8 @@ ThemeData ns3Theme(
       labelTextStyle: WidgetStateProperty.resolveWith((states) {
         final selected = states.contains(WidgetState.selected);
         return TextStyle(
+          fontFamily: appFont,
+          fontFamilyFallback: appFontFallback,
           fontSize: 12,
           fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
           color: selected ? scheme.onSurface : scheme.onSurfaceVariant,
@@ -303,8 +322,15 @@ ThemeData ns3Theme(
       dividerHeight: 0,
       labelColor: scheme.onPrimaryContainer,
       unselectedLabelColor: scheme.onSurfaceVariant,
-      labelStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800),
+      labelStyle: const TextStyle(
+        fontFamily: appFont,
+        fontFamilyFallback: appFontFallback,
+        fontSize: 14,
+        fontWeight: FontWeight.w800,
+      ),
       unselectedLabelStyle: const TextStyle(
+        fontFamily: appFont,
+        fontFamilyFallback: appFontFallback,
         fontSize: 14,
         fontWeight: FontWeight.w600,
       ),
@@ -352,6 +378,8 @@ ThemeData ns3Theme(
       ),
       textStyle: WidgetStatePropertyAll(
         TextStyle(
+          fontFamily: appFont,
+          fontFamilyFallback: appFontFallback,
           fontSize: 16,
           fontWeight: FontWeight.w500,
           color: scheme.onSurface,
@@ -359,6 +387,8 @@ ThemeData ns3Theme(
       ),
       hintStyle: WidgetStatePropertyAll(
         TextStyle(
+          fontFamily: appFont,
+          fontFamilyFallback: appFontFallback,
           color: scheme.onSurfaceVariant,
           fontWeight: FontWeight.w500,
           fontSize: 15,
@@ -372,7 +402,12 @@ ThemeData ns3Theme(
         side: BorderSide.none,
         splashFactory: NoSplash.splashFactory,
         padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
-        textStyle: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+        textStyle: const TextStyle(
+          fontFamily: appFont,
+          fontFamilyFallback: appFontFallback,
+          fontSize: 15,
+          fontWeight: FontWeight.w700,
+        ),
       ).copyWith(
         overlayColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.pressed)) {
@@ -393,7 +428,12 @@ ThemeData ns3Theme(
         foregroundColor: scheme.onSurface,
         splashFactory: NoSplash.splashFactory,
         padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-        textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+        textStyle: const TextStyle(
+          fontFamily: appFont,
+          fontFamilyFallback: appFontFallback,
+          fontSize: 14,
+          fontWeight: FontWeight.w700,
+        ),
       ).copyWith(
         overlayColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.pressed)) {
@@ -410,7 +450,11 @@ ThemeData ns3Theme(
       style: TextButton.styleFrom(
         shape: const StadiumBorder(),
         splashFactory: NoSplash.splashFactory,
-        textStyle: const TextStyle(fontWeight: FontWeight.w700),
+        textStyle: const TextStyle(
+          fontFamily: appFont,
+          fontFamilyFallback: appFontFallback,
+          fontWeight: FontWeight.w700,
+        ),
       ).copyWith(
         overlayColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.pressed)) {
@@ -446,6 +490,8 @@ ThemeData ns3Theme(
       backgroundColor: Colors.transparent,
       selectedColor: Colors.transparent,
       labelStyle: TextStyle(
+        fontFamily: appFont,
+        fontFamilyFallback: appFontFallback,
         color: WidgetStateColor.resolveWith(
           (states) => states.contains(WidgetState.selected)
               ? scheme.primary
@@ -463,6 +509,8 @@ ThemeData ns3Theme(
       behavior: SnackBarBehavior.floating,
       backgroundColor: scheme.inverseSurface,
       contentTextStyle: TextStyle(
+        fontFamily: appFont,
+        fontFamilyFallback: appFontFallback,
         color: scheme.onInverseSurface,
         fontWeight: FontWeight.w600,
       ),

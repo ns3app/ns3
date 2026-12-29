@@ -37,7 +37,8 @@ class CollectionScreen extends StatefulWidget {
   State<CollectionScreen> createState() => _CollectionScreenState();
 }
 
-class _CollectionScreenState extends State<CollectionScreen> {
+class _CollectionScreenState extends State<CollectionScreen>
+    with CollapsingHeaderScroll {
   Collection? _collection;
   String? _error;
   bool _loading = true;
@@ -83,101 +84,132 @@ class _CollectionScreenState extends State<CollectionScreen> {
   @override
   Widget build(BuildContext context) {
     final collection = _collection;
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(widget.kind == 'playlist' ? 'Playlist' : 'Album'),
-        actions: [
-          if (collection != null)
-            ListenableBuilder(
-              listenable: LibraryStore.instance,
-              builder: (context, _) {
-                final saved = LibraryStore.instance.isCollectionSaved(
-                  collection.id,
-                );
-                return GlowIconButton(
-                  tooltip: saved ? 'Remove from library' : 'Save to library',
-                  icon: Icon(
-                    saved
-                        ? Icons.bookmark_rounded
-                        : Icons.bookmark_border_rounded,
-                    color: saved ? Theme.of(context).colorScheme.primary : null,
+    final topPad = MediaQuery.viewPaddingOf(context).top;
+    final headerActions = <Widget>[
+      if (collection != null)
+        ListenableBuilder(
+          listenable: LibraryStore.instance,
+          builder: (context, _) {
+            final saved = LibraryStore.instance.isCollectionSaved(
+              collection.id,
+            );
+            return GlowIconButton(
+              tooltip: saved ? 'Remove from library' : 'Save to library',
+              icon: Icon(
+                saved ? Icons.bookmark_rounded : Icons.bookmark_border_rounded,
+                color: saved ? Theme.of(context).colorScheme.primary : null,
+              ),
+              onPressed: () async {
+                await LibraryStore.instance.toggleSavedCollection(
+                  SavedCollection(
+                    id: collection.id,
+                    kind: widget.kind,
+                    name: collection.name,
+                    artists: collection.artists,
+                    coverUrl: collection.coverUrl,
+                    source: collection.source.isNotEmpty
+                        ? collection.source
+                        : (widget.source ?? ''),
                   ),
-                  onPressed: () async {
-                    await LibraryStore.instance.toggleSavedCollection(
-                      SavedCollection(
-                        id: collection.id,
-                        kind: widget.kind,
-                        name: collection.name,
-                        artists: collection.artists,
-                        coverUrl: collection.coverUrl,
-                        source: collection.source.isNotEmpty
-                            ? collection.source
-                            : (widget.source ?? ''),
-                      ),
-                    );
-                    if (!context.mounted) return;
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text(
-                          saved
-                              ? 'Removed from library'
-                              : (widget.kind == 'album'
-                                  ? 'Saved to Library → Albums'
-                                  : 'Saved to Library → Playlists'),
-                        ),
-                      ),
-                    );
-                  },
+                );
+                if (!context.mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(
+                      saved
+                          ? 'Removed from library'
+                          : (widget.kind == 'album'
+                              ? 'Saved to Library → Albums'
+                              : 'Saved to Library → Playlists'),
+                    ),
+                  ),
                 );
               },
-            ),
-          if (collection != null &&
-              collection.tracks.any(
-                (track) => !track.id.startsWith('local:'),
-              ))
-            GlowIconButton(
-              tooltip: 'Download all',
-              icon: const Icon(Icons.download_rounded),
-              onPressed: () => downloadTracksFromUi(
-                context,
-                collection.tracks,
-                label: collection.name,
+            );
+          },
+        ),
+      if (collection != null &&
+          collection.tracks.any(
+            (track) => !track.id.startsWith('local:'),
+          ))
+        GlowIconButton(
+          tooltip: 'Download all',
+          icon: const Icon(Icons.download_rounded),
+          onPressed: () => downloadTracksFromUi(
+            context,
+            collection.tracks,
+            label: collection.name,
+          ),
+        ),
+      if (collection != null && collection.tracks.isNotEmpty)
+        GlowIconButton(
+          tooltip: 'Copy as local playlist',
+          icon: const Icon(Icons.playlist_add_rounded),
+          onPressed: () async {
+            final pl = await showCreatePlaylistDialog(
+              context,
+              initialTracks: collection.tracks,
+              suggestedName: collection.name,
+            );
+            if (pl != null && context.mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(
+                    'Created "${pl.name}" (${pl.tracks.length} songs)',
+                  ),
+                ),
+              );
+            }
+          },
+        ),
+    ];
+
+    final bodyContent = _loading
+        ? Padding(
+            padding: EdgeInsets.only(top: topPad + 120),
+            child: const TrackListSkeleton(count: 10),
+          )
+        : _error != null
+            ? Padding(
+                padding: EdgeInsets.only(top: topPad + 120),
+                child: ErrorState(message: _error!, onRetry: _load),
+              )
+            : collection == null
+                ? const SizedBox.shrink()
+                : _collectionBody(collection, topPad);
+
+    return Scaffold(
+      body: NotificationListener<ScrollNotification>(
+        onNotification: onHeaderScroll,
+        child: Stack(
+          children: [
+            Positioned.fill(child: bodyContent),
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              child: BigHeader(
+                title: widget.kind == 'playlist' ? 'Playlist' : 'Album',
+                progress: headerProgress,
+                leading: const BigHeaderBackButton(),
+                trailing: headerActions.isEmpty
+                    ? null
+                    : Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: headerActions,
+                      ),
+                collapsedTrailingReserve: headerActions.isEmpty
+                    ? 0.0
+                    : headerActions.length * 44.0 + 8.0,
               ),
             ),
-          if (collection != null && collection.tracks.isNotEmpty)
-            GlowIconButton(
-              tooltip: 'Copy as local playlist',
-              icon: const Icon(Icons.playlist_add_rounded),
-              onPressed: () async {
-                final pl = await showCreatePlaylistDialog(
-                  context,
-                  initialTracks: collection.tracks,
-                  suggestedName: collection.name,
-                );
-                if (pl != null && context.mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text(
-                        'Created "${pl.name}" (${pl.tracks.length} songs)',
-                      ),
-                    ),
-                  );
-                }
-              },
-            ),
-        ],
+          ],
+        ),
       ),
-      body: _loading
-          ? const TrackListSkeleton(count: 10)
-          : _error != null
-              ? ErrorState(message: _error!, onRetry: _load)
-              : collection == null
-                  ? const SizedBox.shrink()
-                  : _collectionBody(collection),
     );
   }
 
-  Widget _collectionBody(Collection collection) {
+  Widget _collectionBody(Collection collection, double topPad) {
     final ctxLabel =
         '${widget.kind == 'playlist' ? 'Playlist' : 'Album'} • ${collection.name}';
     return Stack(
@@ -186,7 +218,7 @@ class _CollectionScreenState extends State<CollectionScreen> {
           top: 0,
           left: 0,
           right: 0,
-          height: 340,
+          height: topPad + 460,
           child: ClipRect(
             child: RepaintBoundary(
               child: ArtworkBackdrop(url: collection.coverUrl, blur: 52),
@@ -194,14 +226,17 @@ class _CollectionScreenState extends State<CollectionScreen> {
           ),
         ),
         ExpressiveRefreshIndicator(
-          edgeOffset: 10,
+          edgeOffset: topPad + 120,
           onRefresh: () => _load(showSkeleton: false),
           child: ListView.builder(
             physics: const AlwaysScrollableScrollPhysics(
               parent: BouncingScrollPhysics(),
             ),
-            padding: EdgeInsets.only(
-              bottom: MediaQuery.paddingOf(context).bottom + 32,
+            padding: EdgeInsets.fromLTRB(
+              0,
+              topPad + 128,
+              0,
+              MediaQuery.paddingOf(context).bottom + 32,
             ),
             itemCount: collection.tracks.length + 1,
             itemBuilder: (context, index) {
@@ -450,13 +485,14 @@ class _TrackRow extends StatelessWidget {
       listenable: PlayerController.instance,
       builder: (context, _) {
         final isCurrent = PlayerController.instance.current?.id == track.id;
-        return ListTile(
-          contentPadding: const EdgeInsets.only(left: 20, right: 4),
-          horizontalTitleGap: 8,
-          tileColor: isCurrent
+        return Material(
+          color: isCurrent
               ? scheme.secondaryContainer.withValues(alpha: 0.45)
-              : null,
-          leading: SizedBox(
+              : Colors.transparent,
+          child: ListTile(
+            contentPadding: const EdgeInsets.only(left: 20, right: 4),
+            horizontalTitleGap: 8,
+            leading: SizedBox(
             width: 28,
             child: isCurrent
                 ? Center(
@@ -519,6 +555,7 @@ class _TrackRow extends StatelessWidget {
             index: listIndex,
             contextLabel: contextLabel,
           ),
+        ),
         );
       },
     );

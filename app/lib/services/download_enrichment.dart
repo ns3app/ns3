@@ -42,7 +42,8 @@ class CoverArtwork {
       return CoverArtwork(bytes: data, mimeType: 'image/png', extension: 'png');
     }
     if (starts(const [0xFF, 0xD8, 0xFF])) {
-      return CoverArtwork(bytes: data, mimeType: 'image/jpeg', extension: 'jpg');
+      return CoverArtwork(
+          bytes: data, mimeType: 'image/jpeg', extension: 'jpg');
     }
     if (starts(const [0x47, 0x49, 0x46, 0x38])) {
       return CoverArtwork(bytes: data, mimeType: 'image/gif', extension: 'gif');
@@ -52,7 +53,8 @@ class CoverArtwork {
     }
     if (starts(const [0x49, 0x49, 0x2A, 0x00]) ||
         starts(const [0x4D, 0x4D, 0x00, 0x2A])) {
-      return CoverArtwork(bytes: data, mimeType: 'image/tiff', extension: 'tif');
+      return CoverArtwork(
+          bytes: data, mimeType: 'image/tiff', extension: 'tif');
     }
     final normalized = mimeType.trim().toLowerCase();
     switch (normalized) {
@@ -64,11 +66,14 @@ class CoverArtwork {
           extension: 'jpg',
         );
       case 'image/png':
-        return CoverArtwork(bytes: data, mimeType: 'image/png', extension: 'png');
+        return CoverArtwork(
+            bytes: data, mimeType: 'image/png', extension: 'png');
       case 'image/gif':
-        return CoverArtwork(bytes: data, mimeType: 'image/gif', extension: 'gif');
+        return CoverArtwork(
+            bytes: data, mimeType: 'image/gif', extension: 'gif');
       case 'image/bmp':
-        return CoverArtwork(bytes: data, mimeType: 'image/bmp', extension: 'bmp');
+        return CoverArtwork(
+            bytes: data, mimeType: 'image/bmp', extension: 'bmp');
       case 'image/tiff':
         return CoverArtwork(
           bytes: data,
@@ -174,7 +179,8 @@ class DownloadEnrichmentPipeline {
         _writeLyricsSidecar =
             writeLyricsSidecar ?? LyricsService.instance.writeLrcSidecar;
 
-  static final DownloadEnrichmentPipeline standard = DownloadEnrichmentPipeline();
+  static final DownloadEnrichmentPipeline standard =
+      DownloadEnrichmentPipeline();
 
   final Future<Track> Function(Track track) _enrichTrack;
   final Future<SyncedLyrics> Function(Track track) _fetchLyrics;
@@ -323,17 +329,15 @@ Future<CoverArtwork?> fetchTrackCoverArtwork(Track track) async {
   final uri = Uri.parse(originalArtworkUrl(raw));
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
   try {
-    final request = await client
-        .getUrl(uri)
-        .timeout(const Duration(seconds: 6));
+    final request =
+        await client.getUrl(uri).timeout(const Duration(seconds: 6));
     request.headers.set(HttpHeaders.userAgentHeader, 'ns3/1.0 (artwork)');
+    request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
     request.headers.set(
       HttpHeaders.acceptHeader,
       'image/jpeg,image/png,image/gif,image/bmp,image/tiff,*/*;q=0.4',
     );
-    final response = await request
-        .close()
-        .timeout(const Duration(seconds: 6));
+    final response = await request.close().timeout(const Duration(seconds: 6));
     if (response.statusCode < 200 || response.statusCode >= 300) {
       await response.drain<void>().catchError((_) {});
       return null;

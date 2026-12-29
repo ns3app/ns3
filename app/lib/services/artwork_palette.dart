@@ -118,7 +118,9 @@ class ArtworkPaletteExtractor {
     final pending = _inflight[url];
     if (pending != null) return (await pending) ?? ArtworkPalette.fallback;
 
-    final future = _compute(url).whenComplete(() => _inflight.remove(url));
+    final future = _compute(url).whenComplete(() {
+      _inflight.remove(url);
+    });
     _inflight[url] = future;
     final result = await future;
     // Never poison the cache with fallback colors on transient network errors.
@@ -229,11 +231,14 @@ class ArtworkPaletteExtractor {
           if (hsl.saturation < 0.12) continue;
 
           // Favor vibrant mid-tones just like Apple Music's ambient renderer.
-          final lightScore = 1.0 - math.pow((2.0 * hsl.lightness - 1.0).abs(), 1.45);
+          final lightScore =
+              1.0 - math.pow((2.0 * hsl.lightness - 1.0).abs(), 1.45);
           final satScore = math.pow(hsl.saturation, 1.35);
-          final w = spatialW * (0.18 + satScore * 3.0) * (0.35 + lightScore * 0.65);
+          final w =
+              spatialW * (0.18 + satScore * 3.0) * (0.35 + lightScore * 0.65);
 
-          final bucket = ((hsl.hue / (360.0 / _bucketCount)).floor()) % _bucketCount;
+          final bucket =
+              ((hsl.hue / (360.0 / _bucketCount)).floor()) % _bucketCount;
           weights[bucket] += w;
           rSum[bucket] += r * w;
           gSum[bucket] += g * w;
@@ -276,7 +281,10 @@ class ArtworkPaletteExtractor {
         return ArtworkPalette(
           dominant: d,
           secondary: s,
-          accent: mono.withSaturation(subtleSat * 0.6).withLightness(0.78).toColor(),
+          accent: mono
+              .withSaturation(subtleSat * 0.6)
+              .withLightness(0.78)
+              .toColor(),
           meshColors: [
             mono.withSaturation(subtleSat).withLightness(0.32).toColor(),
             mono.withSaturation(subtleSat).withLightness(0.22).toColor(),
@@ -318,7 +326,8 @@ class ArtworkPaletteExtractor {
           ? HSLColor.fromColor(bucketColor(secondBucket))
           : baseHsl.withHue((baseHsl.hue + 38) % 360);
 
-      Color clampLuminance(double hue, double sat, double light, double maxLum) {
+      Color clampLuminance(
+          double hue, double sat, double light, double maxLum) {
         var l = light;
         var color = HSLColor.fromAHSL(1.0, hue, sat, l).toColor();
         var lum = color.computeLuminance();
@@ -330,29 +339,29 @@ class ArtworkPaletteExtractor {
         return color;
       }
 
-      // Apple Music-inspired velvety depth: luminance-balanced dominant &
-      // deeper contrasting secondary so bright yellow/lime/cyan covers never
-      // wash out white controls or lyrics.
+      // Apple Music-inspired velvety depth: rich luminous colors that stay
+      // vibrant instead of turning muddy brown, while keeping white controls legible.
       final dominant = clampLuminance(
         baseHsl.hue,
-        (baseHsl.saturation * 0.92).clamp(0.36, 0.78),
-        (0.26 + baseHsl.lightness * 0.16).clamp(0.27, 0.38),
-        0.14,
+        (baseHsl.saturation * 1.08).clamp(0.42, 0.88),
+        (0.32 + baseHsl.lightness * 0.16).clamp(0.32, 0.46),
+        0.22,
       );
 
       final secondary = clampLuminance(
         secHsl.hue,
-        (secHsl.saturation * 0.85).clamp(0.28, 0.68),
-        (0.14 + secHsl.lightness * 0.10).clamp(0.15, 0.23),
-        0.08,
+        (secHsl.saturation * 1.02).clamp(0.34, 0.78),
+        (0.18 + secHsl.lightness * 0.12).clamp(0.18, 0.30),
+        0.14,
       );
 
-      final accentSource = hasDistinctSecond && secHsl.saturation > baseHsl.saturation + 0.12
-          ? secHsl
-          : baseHsl;
+      final accentSource =
+          hasDistinctSecond && secHsl.saturation > baseHsl.saturation + 0.10
+              ? secHsl
+              : baseHsl;
       final accent = accentSource
-          .withSaturation(accentSource.saturation.clamp(0.45, 0.88))
-          .withLightness(0.70)
+          .withSaturation(accentSource.saturation.clamp(0.50, 0.94))
+          .withLightness(0.72)
           .toColor();
 
       Color shapeMeshTone(int qIdx, Color fallback, double targetLight) {
@@ -365,18 +374,19 @@ class ArtworkPaletteExtractor {
         );
         final hsl = HSLColor.fromColor(raw);
         final sat = hsl.saturation < 0.14
-            ? (baseHsl.saturation * 0.55).clamp(0.18, 0.45)
-            : (hsl.saturation * 1.18).clamp(0.42, 0.86);
+            ? (baseHsl.saturation * 0.60).clamp(0.20, 0.50)
+            : (hsl.saturation * 1.28).clamp(0.48, 0.92);
         final hue = hsl.saturation < 0.14 ? baseHsl.hue : hsl.hue;
-        final light = (targetLight + hsl.lightness * 0.14).clamp(0.22, 0.48);
-        return clampLuminance(hue, sat, light, 0.14);
+        final light = (targetLight + hsl.lightness * 0.16).clamp(0.28, 0.54);
+        return clampLuminance(hue, sat, light, 0.24);
       }
 
       final meshColors = <Color>[
-        shapeMeshTone(0, dominant, 0.28),
-        shapeMeshTone(1, Color.lerp(dominant, accent, 0.28) ?? dominant, 0.25),
-        shapeMeshTone(2, secondary, 0.18),
-        shapeMeshTone(3, Color.lerp(secondary, dominant, 0.42) ?? secondary, 0.22),
+        shapeMeshTone(0, dominant, 0.34),
+        shapeMeshTone(1, Color.lerp(dominant, accent, 0.32) ?? dominant, 0.30),
+        shapeMeshTone(2, secondary, 0.22),
+        shapeMeshTone(
+            3, Color.lerp(secondary, dominant, 0.45) ?? secondary, 0.28),
       ];
 
       return ArtworkPalette(

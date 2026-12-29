@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -48,6 +49,19 @@ int coverCacheExtent(double logicalSize, double devicePixelRatio) {
   return 512;
 }
 
+String? _localCoverPath(String url) {
+  final value = url.trim();
+  if (value.startsWith('file://')) {
+    try {
+      return Uri.parse(value).toFilePath();
+    } catch (_) {
+      return null;
+    }
+  }
+  if (value.startsWith('/')) return value;
+  return null;
+}
+
 /// Network cover image with a graceful placeholder and fast cached decoding.
 class CoverArt extends StatelessWidget {
   final String url;
@@ -79,35 +93,51 @@ class CoverArt extends StatelessWidget {
       MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0,
     );
 
+    final localPath = _localCoverPath(url);
+    Widget imageWidget;
+    if (url.isEmpty) {
+      imageWidget = placeholder;
+    } else if (localPath != null) {
+      imageWidget = Image.file(
+        File(localPath),
+        width: size,
+        height: size,
+        fit: BoxFit.cover,
+        cacheWidth: cacheExtent,
+        cacheHeight: cacheExtent,
+        gaplessPlayback: true,
+        errorBuilder: (_, __, ___) => placeholder,
+      );
+    } else {
+      imageWidget = Image.network(
+        url,
+        width: size,
+        height: size,
+        fit: BoxFit.cover,
+        cacheWidth: cacheExtent,
+        cacheHeight: cacheExtent,
+        gaplessPlayback: true,
+        errorBuilder: (_, __, ___) => placeholder,
+        frameBuilder: (context, child, frame, wasSync) {
+          if (wasSync) return child;
+          return Stack(
+            fit: StackFit.passthrough,
+            children: [
+              placeholder,
+              AnimatedOpacity(
+                opacity: frame == null ? 0.0 : 1.0,
+                duration: const Duration(milliseconds: 180),
+                curve: Curves.easeOut,
+                child: child,
+              ),
+            ],
+          );
+        },
+      );
+    }
     final image = ClipRRect(
       borderRadius: BorderRadius.circular(radius),
-      child: url.isEmpty
-          ? placeholder
-          : Image.network(
-              url,
-              width: size,
-              height: size,
-              fit: BoxFit.cover,
-              cacheWidth: cacheExtent,
-              cacheHeight: cacheExtent,
-              gaplessPlayback: true,
-              errorBuilder: (_, __, ___) => placeholder,
-              frameBuilder: (context, child, frame, wasSync) {
-                if (wasSync) return child;
-                return Stack(
-                  fit: StackFit.passthrough,
-                  children: [
-                    placeholder,
-                    AnimatedOpacity(
-                      opacity: frame == null ? 0.0 : 1.0,
-                      duration: const Duration(milliseconds: 180),
-                      curve: Curves.easeOut,
-                      child: child,
-                    ),
-                  ],
-                );
-              },
-            ),
+      child: imageWidget,
     );
 
     if (!elevated) return image;
