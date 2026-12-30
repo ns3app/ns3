@@ -94,15 +94,13 @@ Future<T?> showFrostedPopup<T>({
       );
     },
     transitionBuilder: (_, anim, __, child) {
-      final curved = CurvedAnimation(
-        parent: anim,
-        curve: const Cubic(0.22, 1.0, 0.36, 1.0),
-        reverseCurve: Curves.easeInCubic,
-      );
-      return FadeTransition(
-        opacity: curved,
-        child: ScaleTransition(
-          scale: Tween<double>(begin: 0.90, end: 1.0).animate(curved),
+      final t = anim.status == AnimationStatus.reverse
+          ? Curves.easeInCubic.transform(anim.value)
+          : const Cubic(0.22, 1.0, 0.36, 1.0).transform(anim.value);
+      return Opacity(
+        opacity: t,
+        child: Transform.scale(
+          scale: ui.lerpDouble(0.90, 1.0, t)!,
           child: child,
         ),
       );
@@ -148,7 +146,12 @@ Future<T?> showFrostedMenuPopup<T>({
   const sideMargin = 14.0;
 
   Rect anchorRect;
-  if (box != null && box.hasSize && overlay != null && overlay.hasSize) {
+  if (box != null &&
+      box.attached &&
+      box.hasSize &&
+      overlay != null &&
+      overlay.attached &&
+      overlay.hasSize) {
     final topLeft = box.localToGlobal(Offset.zero, ancestor: overlay);
     anchorRect = topLeft & box.size;
   } else {
@@ -171,21 +174,25 @@ Future<T?> showFrostedMenuPopup<T>({
   final spaceAbove = anchorRect.top - safeTop - 6.0;
   final openUp = spaceBelow < estH && spaceAbove > spaceBelow;
 
-  final effectiveW = math.min(menuWidth, screenSize.width - sideMargin * 2);
+  final effectiveW = math.max(
+    1.0,
+    math.min(menuWidth, screenSize.width - sideMargin * 2),
+  );
+  final maxLeft = math.max(sideMargin, screenSize.width - sideMargin - effectiveW);
   final alignRight = anchorRect.center.dx >= screenSize.width * 0.45;
   final left = alignRight
-      ? (anchorRect.right - effectiveW)
-          .clamp(sideMargin, screenSize.width - sideMargin - effectiveW)
-      : anchorRect.left
-          .clamp(sideMargin, screenSize.width - sideMargin - effectiveW);
+      ? (anchorRect.right - effectiveW).clamp(sideMargin, maxLeft)
+      : anchorRect.left.clamp(sideMargin, maxLeft);
 
   final double? top;
   final double? bottom;
   final double availVertical;
   if (openUp) {
     top = null;
+    final minBottom = mq.padding.bottom + 12.0;
+    final maxBottom = math.max(minBottom, screenSize.height - safeTop - 80.0);
     bottom = (screenSize.height - anchorRect.top + 6.0)
-        .clamp(mq.padding.bottom + 12.0, screenSize.height - safeTop - 80.0);
+        .clamp(minBottom, maxBottom);
     availVertical = math.max(120.0, math.min(maxMenuH, spaceAbove));
   } else {
     bottom = null;
@@ -288,16 +295,14 @@ Future<T?> showFrostedMenuPopup<T>({
       );
     },
     transitionBuilder: (_, anim, __, child) {
-      final curved = CurvedAnimation(
-        parent: anim,
-        curve: const Cubic(0.22, 1.0, 0.36, 1.0),
-        reverseCurve: Curves.easeInCubic,
-      );
-      return FadeTransition(
-        opacity: curved,
-        child: ScaleTransition(
+      final t = anim.status == AnimationStatus.reverse
+          ? Curves.easeInCubic.transform(anim.value)
+          : const Cubic(0.22, 1.0, 0.36, 1.0).transform(anim.value);
+      return Opacity(
+        opacity: t,
+        child: Transform.scale(
           alignment: scaleOrigin,
-          scale: Tween<double>(begin: 0.86, end: 1.0).animate(curved),
+          scale: ui.lerpDouble(0.86, 1.0, t)!,
           child: child,
         ),
       );

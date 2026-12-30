@@ -8,11 +8,65 @@ import '../play.dart';
 import '../services/downloads_manager.dart';
 import '../services/library_store.dart';
 import '../services/player_controller.dart';
+import '../services/provider_guard.dart';
 import 'cover_art.dart';
 import 'download_actions.dart';
 import 'frosted_popup.dart';
 import 'lyrics_sheet.dart';
 import 'song_details_sheet.dart';
+
+class _TextPromptDialog extends StatefulWidget {
+  final String title;
+  final String initialText;
+  final String hintText;
+  final String confirmLabel;
+
+  const _TextPromptDialog({
+    required this.title,
+    required this.initialText,
+    required this.hintText,
+    required this.confirmLabel,
+  });
+
+  @override
+  State<_TextPromptDialog> createState() => _TextPromptDialogState();
+}
+
+class _TextPromptDialogState extends State<_TextPromptDialog> {
+  late final TextEditingController _controller = TextEditingController(
+    text: widget.initialText,
+  );
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title),
+      content: TextField(
+        controller: _controller,
+        autofocus: true,
+        textCapitalization: TextCapitalization.sentences,
+        decoration: InputDecoration(hintText: widget.hintText),
+        onSubmitted: (value) => Navigator.of(context).pop(value),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(_controller.text),
+          child: Text(widget.confirmLabel),
+        ),
+      ],
+    );
+  }
+}
 
 /// Prompts the user to create a new playlist and returns the created playlist.
 Future<UserPlaylist?> showCreatePlaylistDialog(
@@ -20,31 +74,15 @@ Future<UserPlaylist?> showCreatePlaylistDialog(
   List<Track> initialTracks = const [],
   String? suggestedName,
 }) async {
-  final controller = TextEditingController(text: suggestedName ?? '');
   final name = await showDialog<String>(
     context: context,
-    builder: (dialogContext) => AlertDialog(
-      title: const Text('New playlist'),
-      content: TextField(
-        controller: controller,
-        autofocus: true,
-        textCapitalization: TextCapitalization.sentences,
-        decoration: const InputDecoration(hintText: 'Playlist name'),
-        onSubmitted: (value) => Navigator.of(dialogContext).pop(value),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(dialogContext).pop(),
-          child: const Text('Cancel'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.of(dialogContext).pop(controller.text),
-          child: const Text('Create'),
-        ),
-      ],
+    builder: (_) => _TextPromptDialog(
+      title: 'New playlist',
+      initialText: suggestedName ?? '',
+      hintText: 'Playlist name',
+      confirmLabel: 'Create',
     ),
   );
-  controller.dispose();
   if (name == null || name.trim().isEmpty) return null;
   return LibraryStore.instance.createPlaylist(
     name,
@@ -57,31 +95,15 @@ Future<void> showRenamePlaylistDialog(
   BuildContext context,
   UserPlaylist playlist,
 ) async {
-  final controller = TextEditingController(text: playlist.name);
   final name = await showDialog<String>(
     context: context,
-    builder: (dialogContext) => AlertDialog(
-      title: const Text('Rename playlist'),
-      content: TextField(
-        controller: controller,
-        autofocus: true,
-        textCapitalization: TextCapitalization.sentences,
-        decoration: const InputDecoration(hintText: 'Playlist name'),
-        onSubmitted: (value) => Navigator.of(dialogContext).pop(value),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(dialogContext).pop(),
-          child: const Text('Cancel'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.of(dialogContext).pop(controller.text),
-          child: const Text('Save'),
-        ),
-      ],
+    builder: (_) => _TextPromptDialog(
+      title: 'Rename playlist',
+      initialText: playlist.name,
+      hintText: 'Playlist name',
+      confirmLabel: 'Save',
     ),
   );
-  controller.dispose();
   if (name == null || name.trim().isEmpty) return;
   await LibraryStore.instance.renamePlaylist(playlist.id, name);
 }
@@ -263,9 +285,11 @@ class TrackMenuButton extends StatelessWidget {
         onPressed: () async {
           final liked = LibraryStore.instance.isLiked(track.id);
           final disliked = LibraryStore.instance.isDisliked(track.id);
-          final downloadEntry = track.id.startsWith('local:')
-              ? null
-              : DownloadsManager.instance.entryForTrack(track);
+          final onlineOnly = isOnlineOnlySource(track.source);
+          final downloadEntry =
+              track.id.startsWith('local:') || onlineOnly
+                  ? null
+                  : DownloadsManager.instance.entryForTrack(track);
           final action = await showFrostedMenuPopup<String>(
             context: context,
             anchorContext: btnCtx,
@@ -290,7 +314,13 @@ class TrackMenuButton extends StatelessWidget {
                 icon: Icons.playlist_add_rounded,
                 label: 'Add to playlist',
               ),
-              if (!track.id.startsWith('local:'))
+              if (onlineOnly)
+                FrostedMenuItem(
+                  value: 'download',
+                  icon: Icons.cloud_outlined,
+                  label: 'Online streaming only',
+                )
+              else if (!track.id.startsWith('local:'))
                 FrostedMenuItem(
                   value: 'download',
                   icon: downloadActionIcon(downloadEntry),

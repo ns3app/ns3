@@ -74,7 +74,7 @@ class _AnimatedArtworkBlobBackgroundState
   double _settledRotationOffset = 0.0;
   double _activeImpulseRad = 0.0;
   bool _disableAnimations = false;
-  String _requestedTrackId = '';
+  int _paletteReqToken = 0;
 
   @override
   void initState() {
@@ -167,12 +167,12 @@ class _AnimatedArtworkBlobBackgroundState
     ImageProvider? artwork, {
     bool initial = false,
   }) async {
-    _requestedTrackId = trackId;
+    final token = ++_paletteReqToken;
     final extracted = await ArtworkPaletteExtractorService.instance.extract(
       trackKey: trackId,
       imageProvider: artwork,
     );
-    if (!mounted || _requestedTrackId != trackId) return;
+    if (!mounted || token != _paletteReqToken) return;
     if (extracted == _toPalette) return;
 
     if (initial || _disableAnimations) {

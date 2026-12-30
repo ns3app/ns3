@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 
@@ -80,12 +82,16 @@ enum _PlayerMode { artwork, lyrics, queue }
 /// while staying at `1.0` when collapsed inside the Mini Player.
 class SharedMorphArtwork extends StatefulWidget {
   final String artworkUrl;
+  final String? trackKey;
+  final int skipDirection;
   final bool playing;
   final Animation<double> progress;
 
   const SharedMorphArtwork({
     super.key,
     required this.artworkUrl,
+    this.trackKey,
+    this.skipDirection = 1,
     required this.playing,
     required this.progress,
   });
@@ -102,7 +108,7 @@ class _SharedMorphArtworkState extends State<SharedMorphArtwork>
     reverseDuration: const Duration(milliseconds: 320),
     value: widget.playing ? 1.0 : 0.0,
   );
-  late final Animation<double> _playScaleAnim = CurvedAnimation(
+  late final CurvedAnimation _playScaleAnim = CurvedAnimation(
     parent: _playScaleCtrl,
     curve: Curves.easeOutBack,
     reverseCurve: Curves.easeInOutCubic,
@@ -122,55 +128,50 @@ class _SharedMorphArtworkState extends State<SharedMorphArtwork>
 
   @override
   void dispose() {
+    _playScaleAnim.dispose();
     _playScaleCtrl.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final art = _HighResArt(url: widget.artworkUrl);
+    final itemKey =
+        (widget.trackKey != null && widget.trackKey!.isNotEmpty)
+            ? widget.trackKey!
+            : widget.artworkUrl;
     return AnimatedBuilder(
       animation: Listenable.merge([widget.progress, _playScaleAnim]),
-      child: art,
-      builder: (context, child) {
+      builder: (context, _) {
         final artP = PlayerSheetController.intervalOf(
           widget.progress.value,
           0.0,
           0.74,
         );
-        final artSizeT = Curves.easeInOutCubic.transform(
-          PlayerSheetController.intervalOf(artP, 0.0, 0.94),
-        );
-        final arc = math.sin(Curves.easeInOut.transform(artP) * math.pi);
+        final artSizeT = Curves.easeInOutCubic.transform(artP);
+        final arc = math.sin(artP * math.pi);
         final target = ui.lerpDouble(0.84, 1.0, _playScaleAnim.value)!;
         final scale = ui.lerpDouble(1.0, target, artSizeT)!;
         final radius = ui.lerpDouble(10.0, 20.0, artSizeT)! + 5.0 * arc;
         final shadowT = Curves.easeOut.transform(artP);
-        // Keep corner clipping and shadow inside Transform.scale so pausing
-        // shrinks the rounded card and its shadow together instead of exposing
-        // sharp square corners inside an unscaled outer ClipRRect.
-        final card = DecoratedBox(
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(radius),
-            boxShadow: shadowT > 0.01
-                ? [
-                    BoxShadow(
-                      color: Colors.black.withValues(
-                        alpha: 0.40 * shadowT + 0.08 * arc,
-                      ),
-                      blurRadius: 30.0 + 10.0 * arc,
-                      offset: Offset(0, 14.0 * shadowT + 5.0 * arc),
-                    ),
-                  ]
-                : null,
-          ),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(radius),
-            clipBehavior: Clip.antiAlias,
-            child: child,
-          ),
+        final shadowAlpha = shadowT > 0.01
+            ? (0.40 * shadowT + 0.08 * arc)
+            : 0.0;
+        final shadowBlur = 30.0 + 10.0 * arc;
+        final shadowOffsetY = 14.0 * shadowT + 5.0 * arc;
+        final expanded = artSizeT >= 0.5;
+        return _ArtworkSlideCarousel(
+          key: const ValueKey('shared-artwork-carousel'),
+          itemKey: itemKey,
+          artworkUrl: widget.artworkUrl,
+          skipDirection: widget.skipDirection,
+          borderRadius: radius,
+          shadowAlpha: shadowAlpha,
+          shadowBlur: shadowBlur,
+          shadowOffsetY: shadowOffsetY,
+          scale: scale,
+          clipToSlot: !expanded,
+          gapFraction: expanded ? 0.09 : 0.0,
         );
-        return scale == 1.0 ? card : Transform.scale(scale: scale, child: card);
       },
     );
   }
@@ -215,7 +216,6 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   _PlayerMode _lastCompactMode = _PlayerMode.lyrics;
   bool _lyricsFullscreen = false;
   double _volume = 0.72;
-  int _skipDirection = 1;
   ArtworkPalette _palette = ArtworkPalette.fallback;
   String _paletteUrl = '';
 
@@ -287,16 +287,10 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   }
 
   void _skipNext(PlayerController controller) {
-    if (_skipDirection != 1) {
-      setState(() => _skipDirection = 1);
-    }
     controller.next();
   }
 
   void _skipPrevious(PlayerController controller) {
-    if (_skipDirection != -1) {
-      setState(() => _skipDirection = -1);
-    }
     controller.previous();
   }
 
@@ -305,12 +299,25 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
         (_mode != _PlayerMode.artwork ||
             _lyricsFullscreen ||
             _modeCtrl.value > 0.0)) {
-      _mode = _PlayerMode.artwork;
-      _lyricsFullscreen = false;
-      _modeCtrl.value = 0.0;
-      if (mounted) {
+      void reset() {
+        if (!mounted || widget.progress.value > 0.01) return;
+        if (_mode == _PlayerMode.artwork &&
+            !_lyricsFullscreen &&
+            _modeCtrl.value == 0.0) {
+          return;
+        }
+        _mode = _PlayerMode.artwork;
+        _lyricsFullscreen = false;
+        _modeCtrl.value = 0.0;
         setState(() {});
         widget.onArtworkSlotChanged?.call();
+      }
+
+      if (SchedulerBinding.instance.schedulerPhase ==
+          SchedulerPhase.persistentCallbacks) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => reset());
+      } else {
+        reset();
       }
     }
   }
@@ -374,7 +381,16 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
         _palette = instant;
       }
     }
-    if (url.isEmpty) return;
+    if (url.isEmpty) {
+      if (!ArtworkPalette.fallback.sameAs(_palette)) {
+        if (notify && mounted) {
+          setState(() => _palette = ArtworkPalette.fallback);
+        } else {
+          _palette = ArtworkPalette.fallback;
+        }
+      }
+      return;
+    }
     ArtworkPaletteExtractor.instance.extract(url).then((extracted) {
       if (!mounted || _paletteUrl != url) return;
       if (!extracted.sameAs(_palette)) {
@@ -384,17 +400,25 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   }
 
   Future<void> _loadVolume() async {
-    final vol = await getMediaVolume();
-    if (!mounted || vol == null) return;
-    setState(() => _volume = vol.clamp(0.0, 1.0));
+    try {
+      final vol = await getMediaVolume();
+      if (!mounted || vol == null) return;
+      setState(() => _volume = vol.clamp(0.0, 1.0));
+    } catch (_) {}
   }
 
   Future<void> _setVolume(double value) async {
     final safe = value.clamp(0.0, 1.0);
     setState(() => _volume = safe);
-    final applied = await setMediaVolume(safe);
-    if (applied == null) {
-      await widget.playerController.player.setVolume(safe);
+    try {
+      final applied = await setMediaVolume(safe);
+      if (applied == null) {
+        await widget.playerController.setVolume(safe);
+      }
+    } catch (_) {
+      try {
+        await widget.playerController.setVolume(safe);
+      } catch (_) {}
     }
   }
 
@@ -459,25 +483,43 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     return Stack(
       fit: StackFit.expand,
       children: [
-        // Background fades to fully opaque [0.14, 0.52] before any controls
-        // appear, so underlying Home/Library content never bleeds behind text.
-        AnimatedBuilder(
-          animation: widget.progress,
-          builder: (context, _) {
-            final bgAlpha = Curves.easeOutCubic.transform(
-              PlayerSheetController.intervalOf(
-                widget.progress.value,
-                0.14,
-                0.52,
-              ),
-            );
-            return RewindNowPlayingBackground(
+        // Background stays mounted with zero per-frame didUpdateWidget churn,
+        // fades smoothly to fully opaque [0.14, 0.52] before any controls
+        // appear, and pauses its ambient ticker whenever the sheet is closed.
+        ValueListenableBuilder<bool>(
+          valueListenable: widget.sheetController.isOpenNotifier,
+          builder: (context, isOpen, _) {
+            final bg = RewindNowPlayingBackground(
               trackId: track.id,
               artworkUrl: track.images,
-              isPlaying: bgAlpha > 0.005,
-              skipDirection: _skipDirection,
+              isPlaying: isOpen,
+              skipDirection: controller.lastSkipDirection,
               darken: _lyricsFullscreen,
-              opacity: bgAlpha,
+              opacity: 1.0,
+            );
+            return AnimatedBuilder(
+              animation: widget.progress,
+              child: bg,
+              builder: (context, bgChild) {
+                final bgAlpha = Curves.easeOutCubic.transform(
+                  PlayerSheetController.intervalOf(
+                    widget.progress.value,
+                    0.14,
+                    0.52,
+                  ),
+                );
+                // Keep Visibility -> Opacity -> bgChild fixed across the full
+                // [0, 1] range so RewindNowPlayingBackground never unmounts or
+                // resets its ambient phase/palette mid-morph. RenderOpacity
+                // skips saveLayer completely when bgAlpha == 1.0.
+                return Visibility(
+                  visible: bgAlpha > 0.005,
+                  maintainSize: true,
+                  maintainAnimation: true,
+                  maintainState: true,
+                  child: Opacity(opacity: bgAlpha, child: bgChild),
+                );
+              },
             );
           },
         ),
@@ -528,12 +570,10 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                   )
                 : 0.0;
             final slideY = ui.lerpDouble(28.0, 0.0, ctrlT)!;
-            final shifted = slideY <= 0.05
-                ? child!
-                : Transform.translate(
-                    offset: Offset(0.0, slideY),
-                    child: child,
-                  );
+            // Keep Visibility -> Opacity -> Transform.translate tree depth
+            // constant so toggling controls at t=0.74 or settling at t=0.98
+            // never reparents the Scaffold/lyrics/queue subtree or triggers a
+            // GPU layer snap against the backdrop.
             return IgnorePointer(
               ignoring: t < 0.86,
               child: Visibility(
@@ -541,9 +581,13 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                 maintainSize: true,
                 maintainAnimation: true,
                 maintainState: true,
-                child: ctrlT >= 0.999
-                    ? shifted
-                    : Opacity(opacity: ctrlT, child: shifted),
+                child: Opacity(
+                  opacity: ctrlT,
+                  child: Transform.translate(
+                    offset: Offset(0.0, slideY),
+                    child: child,
+                  ),
+                ),
               ),
             );
           },
@@ -566,7 +610,20 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   ) {
     final activeCompactMode =
         _mode == _PlayerMode.artwork ? _lastCompactMode : _mode;
-    final morphArt = RepaintBoundary(child: _HighResArt(url: track.images));
+    final morphArt = RepaintBoundary(
+      child: _ArtworkSlideCarousel(
+        itemKey: track.id.isNotEmpty ? track.id : track.images,
+        artworkUrl: track.images,
+        skipDirection: controller.lastSkipDirection,
+        borderRadius: 0.0,
+        shadowAlpha: 0.0,
+        shadowBlur: 0.0,
+        shadowOffsetY: 0.0,
+        scale: 1.0,
+        clipToSlot: true,
+        gapFraction: 0.0,
+      ),
+    );
 
     return Column(
       children: [
@@ -627,8 +684,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                   math.max(120.0, compactArtLeft - 12.0 - hPad);
               const compactTransportH = 66.0;
               final compactTransportTop = fullH - 12.0 - compactTransportH;
-              final compactScrubberTop =
-                  compactTransportTop - 10.0 - scrubberH;
+              final compactScrubberTop = compactTransportTop - 10.0 - scrubberH;
               final compactPaneTop = compactHeaderTop + compactArtSide + 12.0;
               final compactPaneBottom =
                   (fullH - compactScrubberTop) + errorH + errorGap + 14.0;
@@ -676,6 +732,8 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                             palette: _palette,
                             fullscreen: false,
                             showHeader: false,
+                            isFullyExpanded:
+                                widget.sheetController.isExpandedNotifier,
                             onToggleFullscreen: () =>
                                 setState(() => _lyricsFullscreen = true),
                             onClose: _onDismissOrBack,
@@ -740,12 +798,9 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                       ui.lerpDouble(heroCenter.dy, compactCenter.dy, artYT)!;
                   final artDx = curCenterX - heroCenter.dx;
                   final artDy = curCenterY - heroCenter.dy;
-                  final baseScale =
-                      ui.lerpDouble(1.0, compactScale, artSizeT)!;
-                  final pauseFactor =
-                      ui.lerpDouble(pauseScale, 1.0, artSizeT)!;
-                  final artScale =
-                      (baseScale * pauseFactor).clamp(0.05, 2.0);
+                  final baseScale = ui.lerpDouble(1.0, compactScale, artSizeT)!;
+                  final pauseFactor = ui.lerpDouble(pauseScale, 1.0, artSizeT)!;
+                  final artScale = (baseScale * pauseFactor).clamp(0.05, 2.0);
                   // Compensate corner radius for GPU scale so visual radius
                   // interpolates cleanly from 20dp to 10dp with zero relayout.
                   final visualRadius =
@@ -779,10 +834,10 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                     0.68,
                     Curves.easeInOutCubic,
                   );
-                  final scrubberTop =
-                      ui.lerpDouble(heroScrubberTop, compactScrubberTop, scrubberT)!;
-                  final transportTop =
-                      ui.lerpDouble(heroTransportTop, compactTransportTop, transportT)!;
+                  final scrubberTop = ui.lerpDouble(
+                      heroScrubberTop, compactScrubberTop, scrubberT)!;
+                  final transportTop = ui.lerpDouble(
+                      heroTransportTop, compactTransportTop, transportT)!;
 
                   final paneT = _stagger(
                     p,
@@ -792,9 +847,11 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                   );
                   final paneSlideY = ui.lerpDouble(14.0, 0.0, paneT)!;
                   final rawBlur = 6.0 * (1.0 - paneT);
-                  final paneBlurSigma =
-                      rawBlur <= 0.12 ? 0.0 : (rawBlur * 4.0).roundToDouble() / 4.0;
-                  final quickT = 1.0 - _stagger(p, 0.0, 0.26, Curves.easeInCubic);
+                  final paneBlurSigma = rawBlur <= 0.12
+                      ? 0.0
+                      : (rawBlur * 4.0).roundToDouble() / 4.0;
+                  final quickT =
+                      1.0 - _stagger(p, 0.0, 0.26, Curves.easeInCubic);
                   final quickScale = ui.lerpDouble(0.92, 1.0, quickT)!;
 
                   // Keep ImageFiltered permanently mounted at the exact same
@@ -841,7 +898,8 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                         borderRadius: BorderRadius.circular(rawRadius),
                         boxShadow: [
                           BoxShadow(
-                            color: Colors.black.withValues(alpha: artShadowAlpha),
+                            color:
+                                Colors.black.withValues(alpha: artShadowAlpha),
                             blurRadius: 30.0,
                             offset: const Offset(0, 14.0),
                           ),
@@ -1554,6 +1612,8 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   }
 
   Widget _buildErrorStrip(PlayerController controller) {
+    final needsReconnect = controller.appleAuthRequired;
+    final reconnectBusy = needsReconnect && controller.appleAuthBusy;
     return Container(
       padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
       decoration: BoxDecoration(
@@ -1577,11 +1637,17 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
             ),
           ),
           GlowTextButton(
-            label: 'Retry',
+            label: needsReconnect
+                ? (reconnectBusy ? 'Signing in…' : 'Reconnect')
+                : 'Retry',
             color: _kWhite,
             glowColor: _kWhite,
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            onPressed: controller.retryCurrent,
+            onPressed: needsReconnect
+                ? (reconnectBusy
+                    ? null
+                    : controller.reconnectAppleMusicAndRetry)
+                : controller.retryCurrent,
           ),
         ],
       ),
@@ -1642,9 +1708,11 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                 _sheetTile(
                   downloadActionIcon(
                     DownloadsManager.instance.entryForTrack(track),
+                    source: track.source,
                   ),
                   downloadActionLabel(
                     DownloadsManager.instance.entryForTrack(track),
+                    source: track.source,
                   ),
                   () {
                     Navigator.of(sheetCtx).pop();
@@ -1726,52 +1794,61 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     showFrostedPopup<void>(
       context: context,
       backgroundColor: _kSheetBg,
-      builder: (sheetCtx) => SafeArea(
-        top: false,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 6, 20, 22),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Audio Output',
-                style: TextStyle(
-                  color: _kWhite,
-                  fontSize: 19,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const SizedBox(height: 16),
-              _AppleVolumeRow(volume: _volume, onChanged: _setVolume),
-              const SizedBox(height: 14),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: CircleAvatar(
-                  backgroundColor: _kWhite.withValues(alpha: 0.14),
-                  child: const Icon(
-                    Icons.speaker_group_rounded,
+      builder: (sheetCtx) => StatefulBuilder(
+        builder: (sheetCtx, refresh) => SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 6, 20, 22),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Audio Output',
+                  style: TextStyle(
                     color: _kWhite,
+                    fontSize: 19,
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
-                title: const Text(
-                  'Speakers & Bluetooth',
-                  style: TextStyle(color: _kWhite, fontWeight: FontWeight.w600),
+                const SizedBox(height: 16),
+                _AppleVolumeRow(
+                  volume: _volume,
+                  onChanged: (v) {
+                    refresh(() => _volume = v.clamp(0.0, 1.0));
+                    unawaited(_setVolume(v));
+                  },
                 ),
-                subtitle: const Text(
-                  'Switch system audio output device',
-                  style: TextStyle(color: _kMuted, fontSize: 12.5),
+                const SizedBox(height: 14),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: CircleAvatar(
+                    backgroundColor: _kWhite.withValues(alpha: 0.14),
+                    child: const Icon(
+                      Icons.speaker_group_rounded,
+                      color: _kWhite,
+                    ),
+                  ),
+                  title: const Text(
+                    'Speakers & Bluetooth',
+                    style:
+                        TextStyle(color: _kWhite, fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: const Text(
+                    'Switch system audio output device',
+                    style: TextStyle(color: _kMuted, fontSize: 12.5),
+                  ),
+                  trailing: const Icon(
+                    Icons.chevron_right_rounded,
+                    color: _kMuted,
+                  ),
+                  onTap: () {
+                    Navigator.of(sheetCtx).pop();
+                    openAudioOutput();
+                  },
                 ),
-                trailing: const Icon(
-                  Icons.chevron_right_rounded,
-                  color: _kMuted,
-                ),
-                onTap: () {
-                  Navigator.of(sheetCtx).pop();
-                  openAudioOutput();
-                },
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -1953,7 +2030,8 @@ class _InlinePlayingNextState extends State<_InlinePlayingNext> {
     super.initState();
     _lastActiveIndex = widget.controller.currentIndex;
     _lastTrackId = widget.controller.current?.id;
-    _scroll = ScrollController(initialScrollOffset: _offsetFor(_lastActiveIndex));
+    _scroll =
+        ScrollController(initialScrollOffset: _offsetFor(_lastActiveIndex));
     widget.controller.addListener(_onControllerChanged);
   }
 
@@ -2011,9 +2089,9 @@ class _InlinePlayingNextState extends State<_InlinePlayingNext> {
     final track = queue[queueIndex];
     var occ = 0;
     for (var i = 0; i < queueIndex; i++) {
-      if (queue[i].id == track.id) occ++;
+      if (queue[i].source == track.source && queue[i].id == track.id) occ++;
     }
-    final stableId = '${track.id}#$occ';
+    final stableId = '${track.source}|${track.id}#$occ';
     final artist = track.artists.isEmpty ? 'Unknown artist' : track.artists;
 
     final rowContent = Dismissible(
@@ -2108,7 +2186,8 @@ class _InlinePlayingNextState extends State<_InlinePlayingNext> {
                 if (dragHandle != null) dragHandle,
               ],
             ),
-            onTap: active ? null : () => controller.jumpToQueueIndex(queueIndex),
+            onTap:
+                active ? null : () => controller.jumpToQueueIndex(queueIndex),
           ),
         ),
       ),
@@ -2180,155 +2259,158 @@ class _InlinePlayingNextState extends State<_InlinePlayingNext> {
             slivers: [
               const SliverToBoxAdapter(child: SizedBox(height: 16)),
               if (historyCount > 0) ...[
-              SliverPadding(
-                padding: EdgeInsets.symmetric(horizontal: listHPad),
-                sliver: SliverToBoxAdapter(
-                  child: SizedBox(
-                    height: _kHistoryHeaderH,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      child: Row(
-                        children: [
-                          Icon(
-                            Icons.history_rounded,
-                            size: 16,
-                            color: _kWhite.withValues(alpha: 0.54),
-                          ),
-                          const SizedBox(width: 6),
-                          Text(
-                            'History',
-                            style: TextStyle(
-                              color: _kWhite.withValues(alpha: 0.62),
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w700,
-                              letterSpacing: 0.2,
+                SliverPadding(
+                  padding: EdgeInsets.symmetric(horizontal: listHPad),
+                  sliver: SliverToBoxAdapter(
+                    child: SizedBox(
+                      height: _kHistoryHeaderH,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.history_rounded,
+                              size: 16,
+                              color: _kWhite.withValues(alpha: 0.54),
                             ),
-                          ),
-                          const Spacer(),
-                          Text(
-                            '$historyCount played',
-                            style: TextStyle(
-                              color: _kWhite.withValues(alpha: 0.42),
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w500,
+                            const SizedBox(width: 6),
+                            Text(
+                              'History',
+                              style: TextStyle(
+                                color: _kWhite.withValues(alpha: 0.62),
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 0.2,
+                              ),
                             ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              SliverPadding(
-                padding: EdgeInsets.symmetric(horizontal: listHPad),
-                sliver: SliverFixedExtentList(
-                  itemExtent: _kQueueRowH,
-                  delegate: SliverChildBuilderDelegate(
-                    (context, index) => _buildQueueRow(
-                      context: context,
-                      messenger: messenger,
-                      controller: controller,
-                      queue: queue,
-                      queueIndex: index,
-                      active: false,
-                      played: true,
-                      showAutoplayHeader: false,
-                    ),
-                    childCount: historyCount,
-                  ),
-                ),
-              ),
-            ],
-            if (hasValidActive)
-              SliverPadding(
-                padding: EdgeInsets.symmetric(horizontal: listHPad),
-                sliver: SliverToBoxAdapter(
-                  child: _buildQueueRow(
-                    context: context,
-                    messenger: messenger,
-                    controller: controller,
-                    queue: queue,
-                    queueIndex: activeIndex,
-                    active: true,
-                    played: false,
-                    showAutoplayHeader: false,
-                  ),
-                ),
-              ),
-            if (hasValidActive && upNextCount > 0)
-              SliverPadding(
-                padding: EdgeInsets.fromLTRB(listHPad + 10, 12, listHPad + 10, 4),
-                sliver: SliverToBoxAdapter(
-                  child: Text(
-                    'Up Next • $upNextCount',
-                    style: TextStyle(
-                      color: _kWhite.withValues(alpha: 0.56),
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: 0.2,
-                    ),
-                  ),
-                ),
-              ),
-            if (upNextCount > 0)
-              SliverPadding(
-                padding: EdgeInsets.fromLTRB(listHPad, 0, listHPad, 28),
-                sliver: SliverReorderableList(
-                  itemCount: upNextCount,
-                  onReorderItem: (oldLocal, newLocal) {
-                    final oldQ = upNextStart + oldLocal;
-                    final adjustedLocal =
-                        newLocal > oldLocal ? newLocal + 1 : newLocal;
-                    final newQ = upNextStart + adjustedLocal;
-                    controller.moveQueueItem(oldQ, newQ);
-                  },
-                  proxyDecorator: (child, index, anim) => Material(
-                    color: _kSheetBg.withValues(alpha: 0.85),
-                    borderRadius: BorderRadius.circular(12),
-                    clipBehavior: Clip.antiAlias,
-                    child: child,
-                  ),
-                  itemBuilder: (context, localIndex) {
-                    final qIdx = upNextStart + localIndex;
-                    return _buildQueueRow(
-                      context: context,
-                      messenger: messenger,
-                      controller: controller,
-                      queue: queue,
-                      queueIndex: qIdx,
-                      active: false,
-                      played: false,
-                      showAutoplayHeader: radioStart >= 0 && qIdx == radioStart,
-                      dragHandle: ReorderableDragStartListener(
-                        index: localIndex,
-                        child: Padding(
-                          padding: const EdgeInsets.all(10),
-                          child: Icon(
-                            Icons.drag_handle_rounded,
-                            size: 20,
-                            color: _kWhite.withValues(alpha: 0.48),
-                          ),
+                            const Spacer(),
+                            Text(
+                              '$historyCount played',
+                              style: TextStyle(
+                                color: _kWhite.withValues(alpha: 0.42),
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
-                    );
-                  },
-                ),
-              )
-            else if (hasValidActive)
-              SliverPadding(
-                padding: EdgeInsets.fromLTRB(listHPad + 12, 18, listHPad + 12, 24),
-                sliver: SliverToBoxAdapter(
-                  child: Text(
-                    'No upcoming tracks in queue',
-                    style: TextStyle(
-                      color: _kWhite.withValues(alpha: 0.42),
-                      fontSize: 13,
-                      fontWeight: FontWeight.w500,
                     ),
                   ),
                 ),
-              ),
-          ],
+                SliverPadding(
+                  padding: EdgeInsets.symmetric(horizontal: listHPad),
+                  sliver: SliverFixedExtentList(
+                    itemExtent: _kQueueRowH,
+                    delegate: SliverChildBuilderDelegate(
+                      (context, index) => _buildQueueRow(
+                        context: context,
+                        messenger: messenger,
+                        controller: controller,
+                        queue: queue,
+                        queueIndex: index,
+                        active: false,
+                        played: true,
+                        showAutoplayHeader: false,
+                      ),
+                      childCount: historyCount,
+                    ),
+                  ),
+                ),
+              ],
+              if (hasValidActive)
+                SliverPadding(
+                  padding: EdgeInsets.symmetric(horizontal: listHPad),
+                  sliver: SliverToBoxAdapter(
+                    child: _buildQueueRow(
+                      context: context,
+                      messenger: messenger,
+                      controller: controller,
+                      queue: queue,
+                      queueIndex: activeIndex,
+                      active: true,
+                      played: false,
+                      showAutoplayHeader: false,
+                    ),
+                  ),
+                ),
+              if (hasValidActive && upNextCount > 0)
+                SliverPadding(
+                  padding:
+                      EdgeInsets.fromLTRB(listHPad + 10, 12, listHPad + 10, 4),
+                  sliver: SliverToBoxAdapter(
+                    child: Text(
+                      'Up Next • $upNextCount',
+                      style: TextStyle(
+                        color: _kWhite.withValues(alpha: 0.56),
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.2,
+                      ),
+                    ),
+                  ),
+                ),
+              if (upNextCount > 0)
+                SliverPadding(
+                  padding: EdgeInsets.fromLTRB(listHPad, 0, listHPad, 28),
+                  sliver: SliverReorderableList(
+                    itemCount: upNextCount,
+                    onReorderItem: (oldLocal, newLocal) {
+                      final oldQ = upNextStart + oldLocal;
+                      final adjustedLocal =
+                          newLocal > oldLocal ? newLocal + 1 : newLocal;
+                      final newQ = upNextStart + adjustedLocal;
+                      controller.moveQueueItem(oldQ, newQ);
+                    },
+                    proxyDecorator: (child, index, anim) => Material(
+                      color: _kSheetBg.withValues(alpha: 0.85),
+                      borderRadius: BorderRadius.circular(12),
+                      clipBehavior: Clip.antiAlias,
+                      child: child,
+                    ),
+                    itemBuilder: (context, localIndex) {
+                      final qIdx = upNextStart + localIndex;
+                      return _buildQueueRow(
+                        context: context,
+                        messenger: messenger,
+                        controller: controller,
+                        queue: queue,
+                        queueIndex: qIdx,
+                        active: false,
+                        played: false,
+                        showAutoplayHeader:
+                            radioStart >= 0 && qIdx == radioStart,
+                        dragHandle: ReorderableDragStartListener(
+                          index: localIndex,
+                          child: Padding(
+                            padding: const EdgeInsets.all(10),
+                            child: Icon(
+                              Icons.drag_handle_rounded,
+                              size: 20,
+                              color: _kWhite.withValues(alpha: 0.48),
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                )
+              else if (hasValidActive)
+                SliverPadding(
+                  padding:
+                      EdgeInsets.fromLTRB(listHPad + 12, 18, listHPad + 12, 24),
+                  sliver: SliverToBoxAdapter(
+                    child: Text(
+                      'No upcoming tracks in queue',
+                      style: TextStyle(
+                        color: _kWhite.withValues(alpha: 0.42),
+                        fontSize: 13,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
           ),
         ),
       );
@@ -2345,127 +2427,127 @@ class _InlinePlayingNextState extends State<_InlinePlayingNext> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-        Padding(
-          padding: EdgeInsets.fromLTRB(hPad, 4, hPad, 8),
-          child: Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      'Playing Next',
-                      style: TextStyle(
-                        color: _kWhite,
-                        fontSize: 16.5,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    Text(
-                      controller.queueContext,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: _kWhite.withValues(alpha: 0.56),
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              _QueueModeSquare(
-                tooltip: 'Shuffle',
-                icon: Icons.shuffle_rounded,
-                active: controller.shuffle,
-                onPressed: controller.toggleShuffle,
-              ),
-              const SizedBox(width: 8),
-              _QueueModeSquare(
-                tooltip: 'Repeat',
-                icon: controller.loopMode == LoopMode.one
-                    ? Icons.repeat_one_rounded
-                    : Icons.repeat_rounded,
-                active: controller.loopMode != LoopMode.off,
-                onPressed: controller.cycleLoopMode,
-              ),
-              const SizedBox(width: 8),
-              _QueueModeSquare(
-                tooltip: 'Autoplay',
-                icon: Icons.all_inclusive_rounded,
-                active: controller.autoplayRecommendations,
-                onPressed: () => controller.autoplayRecommendations =
-                    !controller.autoplayRecommendations,
-              ),
-            ],
-          ),
-        ),
-        if (queue.length > 1)
           Padding(
-            padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 6),
+            padding: EdgeInsets.fromLTRB(hPad, 4, hPad, 8),
             child: Row(
-              mainAxisAlignment: MainAxisAlignment.end,
               children: [
-                GlowTextButton(
-                  label: 'Save',
-                  color: _kWhite.withValues(alpha: 0.72),
-                  glowColor: _kWhite,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 4,
-                  ),
-                  textStyle: const TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w600,
-                  ),
-                  onPressed: () async {
-                    final pl = await showCreatePlaylistDialog(
-                      context,
-                      initialTracks: queue,
-                      suggestedName: controller.queueContext,
-                    );
-                    if (pl != null && context.mounted) {
-                      messenger.showSnackBar(
-                        SnackBar(
-                          content: Text(
-                            'Saved "${pl.name}" (${pl.tracks.length} songs)',
-                          ),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Playing Next',
+                        style: TextStyle(
+                          color: _kWhite,
+                          fontSize: 16.5,
+                          fontWeight: FontWeight.w700,
                         ),
-                      );
-                    }
-                  },
+                      ),
+                      Text(
+                        controller.queueContext,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: _kWhite.withValues(alpha: 0.56),
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-                GlowTextButton(
-                  label: 'Clear',
-                  color: _kWhite.withValues(alpha: 0.72),
-                  glowColor: _kWhite,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 4,
-                  ),
-                  textStyle: const TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w600,
-                  ),
-                  onPressed: () => controller.clearQueue(keepCurrent: true),
+                _QueueModeSquare(
+                  tooltip: 'Shuffle',
+                  icon: Icons.shuffle_rounded,
+                  active: controller.shuffle,
+                  onPressed: controller.toggleShuffle,
+                ),
+                const SizedBox(width: 8),
+                _QueueModeSquare(
+                  tooltip: 'Repeat',
+                  icon: controller.loopMode == LoopMode.one
+                      ? Icons.repeat_one_rounded
+                      : Icons.repeat_rounded,
+                  active: controller.loopMode != LoopMode.off,
+                  onPressed: controller.cycleLoopMode,
+                ),
+                const SizedBox(width: 8),
+                _QueueModeSquare(
+                  tooltip: 'Autoplay',
+                  icon: Icons.all_inclusive_rounded,
+                  active: controller.autoplayRecommendations,
+                  onPressed: () => controller.autoplayRecommendations =
+                      !controller.autoplayRecommendations,
                 ),
               ],
             ),
           ),
-        Expanded(
-          child: queue.isEmpty
-              ? const EmptyState(
-                  icon: Icons.queue_music_rounded,
-                  title: 'Queue is empty',
-                )
-              : widget.isFullyExpanded == null
-                  ? buildList(true)
-                  : ValueListenableBuilder<bool>(
-                      valueListenable: widget.isFullyExpanded!,
-                      builder: (_, expanded, __) => buildList(expanded),
+          if (queue.length > 1)
+            Padding(
+              padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 6),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  GlowTextButton(
+                    label: 'Save',
+                    color: _kWhite.withValues(alpha: 0.72),
+                    glowColor: _kWhite,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 4,
                     ),
-        ),
-      ],
+                    textStyle: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    onPressed: () async {
+                      final pl = await showCreatePlaylistDialog(
+                        context,
+                        initialTracks: queue,
+                        suggestedName: controller.queueContext,
+                      );
+                      if (pl != null && context.mounted) {
+                        messenger.showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              'Saved "${pl.name}" (${pl.tracks.length} songs)',
+                            ),
+                          ),
+                        );
+                      }
+                    },
+                  ),
+                  GlowTextButton(
+                    label: 'Clear',
+                    color: _kWhite.withValues(alpha: 0.72),
+                    glowColor: _kWhite,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 4,
+                    ),
+                    textStyle: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    onPressed: () => controller.clearQueue(keepCurrent: true),
+                  ),
+                ],
+              ),
+            ),
+          Expanded(
+            child: queue.isEmpty
+                ? const EmptyState(
+                    icon: Icons.queue_music_rounded,
+                    title: 'Queue is empty',
+                  )
+                : widget.isFullyExpanded == null
+                    ? buildList(true)
+                    : ValueListenableBuilder<bool>(
+                        valueListenable: widget.isFullyExpanded!,
+                        builder: (_, expanded, __) => buildList(expanded),
+                      ),
+          ),
+        ],
       ),
     );
   }
@@ -2508,6 +2590,250 @@ class _QueueModeSquare extends StatelessWidget {
   }
 }
 
+class _ArtSlideItem {
+  final String key;
+  final String url;
+
+  const _ArtSlideItem({required this.key, required this.url});
+}
+
+/// Directional horizontal carousel for song-change artwork transitions.
+///
+/// Slides outgoing and incoming cards strictly along the X axis with zero
+/// crossfade:
+/// - Next / auto-advance (`skipDirection >= 0`): outgoing exits left, incoming
+///   enters from right.
+/// - Previous (`skipDirection < 0`): outgoing exits right, incoming enters from
+///   left.
+class _ArtworkSlideCarousel extends StatefulWidget {
+  final String itemKey;
+  final String artworkUrl;
+  final int skipDirection;
+  final double borderRadius;
+  final double shadowAlpha;
+  final double shadowBlur;
+  final double shadowOffsetY;
+  final double scale;
+  final bool clipToSlot;
+  final double gapFraction;
+
+  const _ArtworkSlideCarousel({
+    super.key,
+    required this.itemKey,
+    required this.artworkUrl,
+    required this.skipDirection,
+    required this.borderRadius,
+    required this.shadowAlpha,
+    required this.shadowBlur,
+    required this.shadowOffsetY,
+    required this.scale,
+    required this.clipToSlot,
+    required this.gapFraction,
+  });
+
+  @override
+  State<_ArtworkSlideCarousel> createState() => _ArtworkSlideCarouselState();
+}
+
+class _ArtworkSlideCarouselState extends State<_ArtworkSlideCarousel>
+    with SingleTickerProviderStateMixin {
+  static const Duration _slideDuration = Duration(milliseconds: 420);
+  static const Cubic _slideEasing = Cubic(0.22, 1.0, 0.36, 1.0);
+
+  late final AnimationController _slideCtrl = AnimationController(
+    vsync: this,
+    duration: _slideDuration,
+    value: 1.0,
+  );
+  late final CurvedAnimation _slideCurve = CurvedAnimation(
+    parent: _slideCtrl,
+    curve: _slideEasing,
+  );
+
+  late _ArtSlideItem _current;
+  late Widget _currentArt;
+  _ArtSlideItem? _outgoing;
+  Widget? _outgoingArt;
+
+  double _outStartFrac = 0.0;
+  double _outEndFrac = -1.0;
+  double _inStartFrac = 1.0;
+  double _inEndFrac = 0.0;
+
+  String get _resolvedKey =>
+      widget.itemKey.isNotEmpty ? widget.itemKey : widget.artworkUrl;
+
+  Widget _buildArt(_ArtSlideItem item) => RepaintBoundary(
+        key: ValueKey('art-slide-item-${item.key}'),
+        child: _HighResArt(url: item.url),
+      );
+
+  @override
+  void initState() {
+    super.initState();
+    _current = _ArtSlideItem(key: _resolvedKey, url: widget.artworkUrl);
+    _currentArt = _buildArt(_current);
+    _slideCtrl.addStatusListener(_onSlideStatus);
+  }
+
+  void _onSlideStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed && _outgoing != null && mounted) {
+      setState(() {
+        _outgoing = null;
+        _outgoingArt = null;
+      });
+    }
+  }
+
+  @override
+  void didUpdateWidget(_ArtworkSlideCarousel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final nextKey = _resolvedKey;
+    if (nextKey == _current.key) {
+      // Same track received an updated artwork URL (e.g. after enrichment):
+      // refresh the image in place without triggering a horizontal slide.
+      if (widget.artworkUrl != _current.url) {
+        _current = _ArtSlideItem(key: nextKey, url: widget.artworkUrl);
+        _currentArt = _buildArt(_current);
+      }
+      return;
+    }
+
+    final nextItem = _ArtSlideItem(key: nextKey, url: widget.artworkUrl);
+    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    if (reduceMotion) {
+      _outgoing = null;
+      _outgoingArt = null;
+      _current = nextItem;
+      _currentArt = _buildArt(nextItem);
+      _slideCtrl.value = 1.0;
+      return;
+    }
+
+    final dir = (widget.skipDirection < 0 ? -1 : 1).toDouble();
+    final curInFrac = (_outgoing != null && _slideCtrl.value < 1.0)
+        ? ui.lerpDouble(_inStartFrac, _inEndFrac, _slideCurve.value)!
+        : 0.0;
+
+    // Keep outgoing and incoming separated by at least one full slot width
+    // even across rapid consecutive skips so cards never snap back or overlap.
+    _outgoing = _current;
+    _outgoingArt = _currentArt;
+    _current = nextItem;
+    _currentArt = _buildArt(nextItem);
+
+    _outStartFrac = curInFrac;
+    _outEndFrac = -dir;
+    _inStartFrac = (curInFrac * dir > 0.0) ? curInFrac + dir : dir;
+    _inEndFrac = 0.0;
+
+    _slideCtrl.forward(from: 0.0);
+  }
+
+  @override
+  void dispose() {
+    _slideCtrl.removeStatusListener(_onSlideStatus);
+    _slideCurve.dispose();
+    _slideCtrl.dispose();
+    super.dispose();
+  }
+
+  Widget _styleCard(Widget child) {
+    final radius = widget.borderRadius;
+    final card = DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(radius),
+        boxShadow: widget.shadowAlpha > 0.001
+            ? [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: widget.shadowAlpha),
+                  blurRadius: widget.shadowBlur,
+                  offset: Offset(0, widget.shadowOffsetY),
+                ),
+              ]
+            : null,
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(radius),
+        clipBehavior: Clip.antiAlias,
+        child: child,
+      ),
+    );
+    return widget.scale == 1.0
+        ? card
+        : Transform.scale(scale: widget.scale, child: card);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final w = constraints.hasBoundedWidth && constraints.maxWidth.isFinite
+            ? constraints.maxWidth
+            : 0.0;
+        final gap = widget.clipToSlot
+            ? 0.0
+            : (w * widget.gapFraction).clamp(24.0, 36.0);
+        final stride = w + gap;
+
+        final stack = AnimatedBuilder(
+          animation: _slideCurve,
+          builder: (context, _) {
+            final t = _slideCurve.value;
+            final sliding = _outgoing != null && _outgoingArt != null && t < 1.0;
+
+            Widget wrapSlide(
+              Key slotKey,
+              Widget art,
+              double frac, {
+              required bool isCard,
+            }) {
+              final styled =
+                  isCard ? _styleCard(art) : SizedBox.expand(child: art);
+              return Transform.translate(
+                key: slotKey,
+                offset: Offset(frac * stride, 0.0),
+                child: styled,
+              );
+            }
+
+            // Keep the active track permanently at Stack slot 0 so settling
+            // from sliding -> idle never unmounts or flickers _HighResArt.
+            final inFrac =
+                sliding ? ui.lerpDouble(_inStartFrac, _inEndFrac, t)! : 0.0;
+            final outFrac =
+                sliding ? ui.lerpDouble(_outStartFrac, _outEndFrac, t)! : 0.0;
+            return Stack(
+              fit: StackFit.expand,
+              clipBehavior: widget.clipToSlot ? Clip.hardEdge : Clip.none,
+              children: [
+                wrapSlide(
+                  ValueKey('art-slot-current-${_current.key}'),
+                  _currentArt,
+                  inFrac,
+                  isCard: !widget.clipToSlot,
+                ),
+                if (sliding)
+                  wrapSlide(
+                    ValueKey('art-slot-outgoing-${_outgoing!.key}'),
+                    _outgoingArt!,
+                    outFrac,
+                    isCard: !widget.clipToSlot,
+                  ),
+              ],
+            );
+          },
+        );
+
+        if (widget.clipToSlot) {
+          return _styleCard(stack);
+        }
+        return stack;
+      },
+    );
+  }
+}
+
 class _HighResArt extends StatelessWidget {
   final String url;
 
@@ -2533,39 +2859,58 @@ class _HighResArt extends StatelessWidget {
       ),
     );
     if (url.isEmpty) return placeholder;
+    final trimmed = url.trim();
+    String? localPath;
+    if (trimmed.startsWith('file://')) {
+      try {
+        localPath = Uri.parse(trimmed).toFilePath();
+      } catch (_) {}
+    } else if (trimmed.startsWith('/')) {
+      localPath = trimmed;
+    }
 
-    return AnimatedSwitcher(
-      duration: const Duration(milliseconds: 260),
-      child: Stack(
+    if (localPath != null) {
+      return SizedBox.expand(
         key: ValueKey(url),
-        fit: StackFit.expand,
-        children: [
-          Image.network(
-            thumbUrl,
-            fit: BoxFit.cover,
-            cacheWidth: 240,
-            cacheHeight: 240,
-            gaplessPlayback: true,
-            errorBuilder: (_, __, ___) => placeholder,
-          ),
-          Image.network(
-            fullUrl,
-            fit: BoxFit.cover,
-            cacheWidth: 1080,
-            gaplessPlayback: true,
-            errorBuilder: (_, __, ___) => const SizedBox.shrink(),
-            frameBuilder: (context, child, frame, wasSync) {
-              if (wasSync) return child;
-              return AnimatedOpacity(
-                opacity: frame == null ? 0 : 1,
-                duration: const Duration(milliseconds: 220),
-                curve: Curves.easeOut,
-                child: child,
-              );
-            },
-          ),
-        ],
-      ),
+        child: Image.file(
+          File(localPath),
+          fit: BoxFit.cover,
+          cacheWidth: 1080,
+          gaplessPlayback: true,
+          errorBuilder: (_, __, ___) => placeholder,
+        ),
+      );
+    }
+
+    return Stack(
+      key: ValueKey(url),
+      fit: StackFit.expand,
+      children: [
+        Image.network(
+          thumbUrl,
+          fit: BoxFit.cover,
+          cacheWidth: 240,
+          cacheHeight: 240,
+          gaplessPlayback: true,
+          errorBuilder: (_, __, ___) => placeholder,
+        ),
+        Image.network(
+          fullUrl,
+          fit: BoxFit.cover,
+          cacheWidth: 1080,
+          gaplessPlayback: true,
+          errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+          frameBuilder: (context, child, frame, wasSync) {
+            if (wasSync) return child;
+            return AnimatedOpacity(
+              opacity: frame == null ? 0 : 1,
+              duration: const Duration(milliseconds: 220),
+              curve: Curves.easeOut,
+              child: child,
+            );
+          },
+        ),
+      ],
     );
   }
 }
@@ -2594,6 +2939,51 @@ class _AppleScrubberState extends State<_AppleScrubber> {
   bool _cancelArmed = false;
   double _dragRatio = 0;
   double _dragStartRatio = 0;
+  String _lastTrackKey = '';
+
+  String _trackKey(PlayerController controller) {
+    final t = controller.current;
+    return t == null ? '' : '${t.source}|${t.id}';
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _lastTrackKey = _trackKey(widget.controller);
+    widget.controller.addListener(_onControllerChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant _AppleScrubber oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onControllerChanged);
+      _lastTrackKey = _trackKey(widget.controller);
+      widget.controller.addListener(_onControllerChanged);
+      if (_dragging || _cancelArmed) {
+        _dragging = false;
+        _cancelArmed = false;
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_onControllerChanged);
+    super.dispose();
+  }
+
+  void _onControllerChanged() {
+    final key = _trackKey(widget.controller);
+    if (key == _lastTrackKey) return;
+    _lastTrackKey = key;
+    if ((_dragging || _cancelArmed) && mounted) {
+      setState(() {
+        _dragging = false;
+        _cancelArmed = false;
+      });
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -2601,8 +2991,9 @@ class _AppleScrubberState extends State<_AppleScrubber> {
       valueListenable: widget.controller.progress,
       builder: (context, prog, _) {
         final durationMs = prog.duration.inMilliseconds;
-        final shownRatio =
-            _dragging ? (_cancelArmed ? _dragStartRatio : _dragRatio) : prog.ratio;
+        final shownRatio = _dragging
+            ? (_cancelArmed ? _dragStartRatio : _dragRatio)
+            : prog.ratio;
         final elapsed = _dragging
             ? Duration(milliseconds: (durationMs * shownRatio).round())
             : prog.position;
@@ -2611,8 +3002,9 @@ class _AppleScrubberState extends State<_AppleScrubber> {
                 milliseconds: math.max(0, durationMs - elapsed.inMilliseconds),
               )
             : Duration.zero;
-        final textColor =
-            (_dragging && !_cancelArmed) ? _kWhite : _kWhite.withValues(alpha: 0.56);
+        final textColor = (_dragging && !_cancelArmed)
+            ? _kWhite
+            : _kWhite.withValues(alpha: 0.56);
 
         return Stack(
           clipBehavior: Clip.none,
@@ -2721,7 +3113,9 @@ class _AppleScrubberState extends State<_AppleScrubber> {
                               color: textColor,
                               fontSize: 11.5,
                               fontWeight: FontWeight.w600,
-                              fontFeatures: const [FontFeature.tabularFigures()],
+                              fontFeatures: const [
+                                FontFeature.tabularFigures()
+                              ],
                             ),
                             child: Text(rightLabel),
                           ),
@@ -2905,9 +3299,8 @@ class _CapsuleBar extends StatelessWidget {
                       alignment: Alignment.centerLeft,
                       widthFactor: ratio.clamp(0.0, 1.0),
                       child: ColoredBox(
-                        color: active
-                            ? _kWhite
-                            : _kWhite.withValues(alpha: 0.80),
+                        color:
+                            active ? _kWhite : _kWhite.withValues(alpha: 0.80),
                       ),
                     ),
                 ],
@@ -2931,8 +3324,7 @@ class _CapsuleBar extends StatelessWidget {
                     checkCancelZone(d.localPosition);
                     onScrubUpdate!(ratioFor(d.localPosition.dx));
                   },
-            onPanEnd:
-                onScrubEnd == null ? null : (_) => onScrubEnd!(ratio),
+            onPanEnd: onScrubEnd == null ? null : (_) => onScrubEnd!(ratio),
             onPanCancel: onScrubCancel,
             child: bar,
           );

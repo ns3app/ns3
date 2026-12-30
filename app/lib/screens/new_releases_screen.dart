@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../backend.dart';
 import '../models.dart';
-import '../routes/card_zoom_route.dart';
+import '../routes/page_transitions.dart';
 import '../services/library_store.dart';
 import '../widgets/common.dart';
 import '../widgets/cover_art.dart';
@@ -33,6 +33,7 @@ class _NewReleasesScreenState extends State<NewReleasesScreen> {
   List<SearchResult> _items = const [];
   String? _error;
   bool _loading = true;
+  int _loadSeq = 0;
 
   @override
   void initState() {
@@ -41,6 +42,7 @@ class _NewReleasesScreenState extends State<NewReleasesScreen> {
   }
 
   Future<void> _load({bool showSkeleton = true}) async {
+    final seq = ++_loadSeq;
     if (mounted && showSkeleton && !_loading) {
       setState(() {
         _loading = true;
@@ -71,13 +73,13 @@ class _NewReleasesScreenState extends State<NewReleasesScreen> {
           }
         }
       }
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _items = list;
         _loading = false;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _error = '$e';
         _loading = false;
@@ -131,13 +133,13 @@ class _NewReleasesScreenState extends State<NewReleasesScreen> {
                             itemCount: _items.length,
                             itemBuilder: (context, index) {
                               final item = _items[index];
-                              return CardZoomSource(
-                                radius: 12,
-                                child: InkWell(
-                                  borderRadius: BorderRadius.circular(14),
-                                  onTap: () => pushCardPage<void>(
-                                    context,
-                                    (_) => CollectionScreen(
+                              final heroTag =
+                                  'ns3-col-newrel-$index-${item.id}';
+                              return InkWell(
+                                borderRadius: BorderRadius.circular(14),
+                                onTap: () => Navigator.of(context).push(
+                                  SteadyPageRoute<void>(
+                                    builder: (_) => CollectionScreen(
                                       backend: widget.backend,
                                       kind: item.itemType == 'playlist'
                                           ? 'playlist'
@@ -145,18 +147,25 @@ class _NewReleasesScreenState extends State<NewReleasesScreen> {
                                       id: item.id,
                                       title: item.name,
                                       source: item.source,
+                                      initialCoverUrl: item.coverUrl,
+                                      initialArtist: item.artists,
+                                      initialAlbumType: item.albumType,
+                                      heroTag: heroTag,
+                                      heroCardRadius: 12,
                                     ),
                                   ),
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      CoverArt(
-                                        url: item.coverUrl,
-                                        size: coverSize,
-                                        radius: 12,
-                                        fallback: item.icon,
-                                      ),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    HeroCoverArt(
+                                      heroTag: heroTag,
+                                      heroCardRadius: 12,
+                                      url: item.coverUrl,
+                                      size: coverSize,
+                                      radius: 12,
+                                      fallback: item.icon,
+                                    ),
                                       const SizedBox(height: 8),
                                       Text(
                                         item.name,
@@ -181,7 +190,6 @@ class _NewReleasesScreenState extends State<NewReleasesScreen> {
                                       ),
                                     ],
                                   ),
-                                ),
                               );
                             },
                           ),

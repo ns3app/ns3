@@ -72,11 +72,16 @@ class ListeningRewindRange {
   factory ListeningRewindRange.of(ListeningRewindPeriod period, DateTime now) {
     final end = DateTime(now.year, now.month, now.day + 1);
     if (period == ListeningRewindPeriod.year) {
+      final isLeap =
+          (now.year % 4 == 0 && now.year % 100 != 0) || now.year % 400 == 0;
+      final prevDay = (isLeap && now.month == 2 && now.day == 29)
+          ? DateTime(now.year - 1, 3, 1)
+          : DateTime(now.year - 1, now.month, now.day + 1);
       return ListeningRewindRange(
         start: DateTime(now.year),
         end: end,
         previousStart: DateTime(now.year - 1),
-        previousEnd: DateTime(now.year - 1, now.month, now.day + 1),
+        previousEnd: prevDay,
       );
     }
     final start = DateTime(end.year, end.month, end.day - period.days);
@@ -633,6 +638,9 @@ class ListeningStatisticsStore {
     }
   }
 
+  Future<void> _saveTail = Future<void>.value();
+  static final RegExp _dayRe = RegExp(r'^\d{4}-\d{2}-\d{2}$');
+
   Future<void> _loadFromDisk() async {
     try {
       final file = await _file();
@@ -646,7 +654,7 @@ class ListeningStatisticsStore {
           if (item is! Map) continue;
           final entry =
               ListeningDailyEntry.fromJson(Map<String, dynamic>.from(item));
-          if (entry.day.isEmpty || entry.track.key.isEmpty) continue;
+          if (!_dayRe.hasMatch(entry.day) || entry.track.key.isEmpty) continue;
           _entries.add(entry);
         }
       }
@@ -657,20 +665,24 @@ class ListeningStatisticsStore {
     }
   }
 
-  Future<void> _saveToDisk() async {
+  Future<void> _saveToDisk() {
     final cutoff = listeningDay(
       DateTime.now().subtract(const Duration(days: _retentionDays)),
     );
     _entries.removeWhere((e) => e.day.compareTo(cutoff) < 0);
-    final target = await _file();
-    await target.parent.create(recursive: true);
-    final tmp = File('${target.path}.tmp');
     final payload = jsonEncode({
       'version': 1,
       'entries': [for (final e in _entries) e.toJson()],
     });
-    await tmp.writeAsString(payload, flush: true);
-    await tmp.rename(target.path);
+    final op = _saveTail.then((_) async {
+      final target = await _file();
+      await target.parent.create(recursive: true);
+      final tmp = File('${target.path}.tmp');
+      await tmp.writeAsString(payload, flush: true);
+      await tmp.rename(target.path);
+    });
+    _saveTail = op.catchError((_) {});
+    return op;
   }
 
   Future<void> add(List<ListeningDailyEntry> deltas) async {

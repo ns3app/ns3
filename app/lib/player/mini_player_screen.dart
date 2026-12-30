@@ -155,9 +155,9 @@ class MiniPlayerScreen extends StatelessWidget {
       onHorizontalDragEnd: (details) {
         final velocity = details.primaryVelocity ?? 0.0;
         final dx = offsetNotifier?.value ?? 0.0;
-        if (velocity < -400 || dx < -60) {
+        if (velocity < -400 || dx < -34) {
           onSkipNext?.call();
-        } else if (velocity > 400 || dx > 60) {
+        } else if (velocity > 400 || dx > 34) {
           onSkipPrevious?.call();
         }
         if (offsetNotifier != null) offsetNotifier.value = 0.0;

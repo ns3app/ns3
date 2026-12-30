@@ -1,5 +1,6 @@
 use std::{
     hash::{BuildHasher, Hash, Hasher},
+    io::Read,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -41,10 +42,7 @@ pub fn auth_op(env: &Env, op: &str, args_json: &str) -> Result<String> {
         }
         "isAuthenticated" => {
             let state = lock(&env.auth);
-            let has_token = state
-                .get("access_token")
-                .map(|value| !value.is_null())
-                .unwrap_or(false);
+            let has_token = has_access_token(&state);
             Ok(json!({ "value": has_token }).to_string())
         }
         "getTokens" => {
@@ -54,7 +52,7 @@ pub fn auth_op(env: &Env, op: &str, args_json: &str) -> Result<String> {
             Ok(json!({
                 "access_token": state.get("access_token").cloned().unwrap_or(Value::Null),
                 "refresh_token": state.get("refresh_token").cloned().unwrap_or(Value::Null),
-                "is_authenticated": state.get("access_token").is_some(),
+                "is_authenticated": has_access_token(&state),
                 "expires_at": expires_at,
                 "is_expired": expired,
             })
@@ -103,6 +101,14 @@ pub fn auth_op(env: &Env, op: &str, args_json: &str) -> Result<String> {
             if auth_url.is_empty() || client_id.is_empty() {
                 return Err(Ns3Error::new("authUrl and clientId are required"));
             }
+            let parsed_auth = reqwest::Url::parse(auth_url)
+                .map_err(|error| Ns3Error::new(format!("invalid authUrl: {error}")))?;
+            if !matches!(parsed_auth.scheme(), "http" | "https") {
+                return Err(Ns3Error::new(format!(
+                    "unsupported authUrl scheme `{}`",
+                    parsed_auth.scheme()
+                )));
+            }
 
             let verifier = pkce_verifier(64);
             let challenge = b64url(&Sha256::digest(verifier.as_bytes()));
@@ -113,9 +119,9 @@ pub fn auth_op(env: &Env, op: &str, args_json: &str) -> Result<String> {
                 pkce.insert("method".to_string(), json!("S256"));
             }
 
+            let sep = if auth_url.contains('?') { '&' } else { '?' };
             let mut url = format!(
-                "{}?client_id={}&response_type=code&redirect_uri={}&code_challenge={}&code_challenge_method=S256",
-                auth_url,
+                "{auth_url}{sep}client_id={}&response_type=code&redirect_uri={}&code_challenge={}&code_challenge_method=S256",
                 percent_encode(client_id),
                 percent_encode(redirect),
                 challenge
@@ -147,6 +153,7 @@ pub fn auth_op(env: &Env, op: &str, args_json: &str) -> Result<String> {
             if token_url.is_empty() {
                 return Err(Ns3Error::new("tokenUrl is required"));
             }
+            crate::natives::check_domain(env, token_url)?;
             let client_id = config.get("clientId").and_then(Value::as_str).unwrap_or("");
             let code = config.get("code").and_then(Value::as_str).unwrap_or("");
             let redirect = config
@@ -185,17 +192,30 @@ pub fn auth_op(env: &Env, op: &str, args_json: &str) -> Result<String> {
                 .collect::<Vec<_>>()
                 .join("&");
 
-            let response = env
-                .client
-                .post(token_url)
-                .header("Content-Type", "application/x-www-form-urlencoded")
-                .body(body)
-                .send()
-                .map_err(|error| Ns3Error::new(format!("token request failed: {error}")))?;
+            let headers = vec![(
+                "Content-Type".to_string(),
+                "application/x-www-form-urlencoded".to_string(),
+            )];
+            let response = crate::natives::send_with_proxy(
+                env,
+                &reqwest::Method::POST,
+                token_url,
+                &headers,
+                Some(&body),
+            )
+            .map_err(|error| Ns3Error::new(format!("token request failed: {error}")))?;
+            crate::natives::validate_redirect_response(env, token_url, &response)?;
             let status = response.status();
-            let text = response
-                .text()
+            const MAX_TOKEN_BODY: usize = 1024 * 1024;
+            let mut raw = Vec::new();
+            response
+                .take(MAX_TOKEN_BODY as u64 + 1)
+                .read_to_end(&mut raw)
                 .map_err(|error| Ns3Error::new(format!("token response failed: {error}")))?;
+            if raw.len() > MAX_TOKEN_BODY {
+                return Err(Ns3Error::new("token response exceeds size limit"));
+            }
+            let text = String::from_utf8_lossy(&raw).into_owned();
 
             if !status.is_success() {
                 return Ok(json!({
@@ -218,6 +238,14 @@ pub fn auth_op(env: &Env, op: &str, args_json: &str) -> Result<String> {
     }
 }
 
+fn has_access_token(state: &serde_json::Map<String, Value>) -> bool {
+    match state.get("access_token") {
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Null) | None => false,
+        Some(_) => true,
+    }
+}
+
 fn merge_auth(env: &Env, value: &Value) {
     {
         let mut state = lock(&env.auth);
@@ -227,7 +255,10 @@ fn merge_auth(env: &Env, value: &Value) {
             }
         }
         if let Some(expires_in) = value.get("expires_in").and_then(Value::as_i64) {
-            state.insert("expires_at".to_string(), json!(now_secs() + expires_in));
+            state.insert(
+                "expires_at".to_string(),
+                json!(now_secs().saturating_add(expires_in)),
+            );
         }
     }
     let _ = env.save_auth();

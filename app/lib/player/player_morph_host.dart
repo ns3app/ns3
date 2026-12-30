@@ -71,12 +71,17 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
   static const double _miniDismissDistance = 96.0;
   static const double _intentThreshold = 4.0;
   static const double _expandedCollapseThreshold = 10.0;
+  static final Object _miniDragSource = Object();
+  static final Object _fullDragSource = Object();
 
   late final AnimationController _dismissCtrl = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 220),
   );
 
+  final Set<int> _downPointers = {};
+  Object? _activeDragSource;
+  bool _idleCheckScheduled = false;
   bool _verticalModeLocked = false;
   bool _dismissingMini = false;
   bool _dismissCommitInFlight = false;
@@ -131,7 +136,9 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
   void _mirrorDismissToExternal() {
     final ext = widget.miniDismissProgress;
     if (ext is ValueNotifier<double> &&
-        (ext.value - _dismissCtrl.value).abs() > 0.0005) {
+        ((_dismissCtrl.value == 0.0 && ext.value != 0.0) ||
+            (_dismissCtrl.value == 1.0 && ext.value != 1.0) ||
+            (ext.value - _dismissCtrl.value).abs() > 0.0005)) {
       ext.value = _dismissCtrl.value;
     }
   }
@@ -155,6 +162,7 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
     if (oldWidget.miniDismissProgress != widget.miniDismissProgress) {
       oldWidget.miniDismissProgress?.removeListener(_syncDismissFromExternal);
       widget.miniDismissProgress?.addListener(_syncDismissFromExternal);
+      _syncDismissFromExternal();
     }
     if (oldWidget.rectTracker != widget.rectTracker) {
       if (oldWidget.rectTracker.canMeasureMini == _canMeasureMini) {
@@ -195,7 +203,46 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
     super.dispose();
   }
 
-  void _onDragStart(DragStartDetails details) {
+  void _onPointerDown(PointerDownEvent event) {
+    _downPointers.add(event.pointer);
+  }
+
+  void _onPointerUpOrCancel(PointerEvent event) {
+    _downPointers.remove(event.pointer);
+    if (_downPointers.isEmpty) {
+      _scheduleIdleSettleCheck();
+    }
+  }
+
+  void _scheduleIdleSettleCheck() {
+    if (!mounted || _idleCheckScheduled) return;
+    _idleCheckScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _idleCheckScheduled = false;
+      if (!mounted || _downPointers.isNotEmpty) return;
+      final t = widget.controller.value;
+      if (!widget.controller.isAnimating && t > 0.001 && t < 0.999) {
+        _activeDragSource = null;
+        _verticalModeLocked = false;
+        _dismissingMini = false;
+        _pendingDy = 0.0;
+        widget.controller.handleDragEnd(0.0);
+      }
+      if (_dismissCtrl.value > 0.001 &&
+          _dismissCtrl.value < 0.999 &&
+          !_dismissCtrl.isAnimating &&
+          !_dismissCommitInFlight) {
+        _dismissingMini = false;
+        _animateDismissBack();
+      }
+    });
+  }
+
+  void _onDragStartFor(Object source, DragStartDetails details) {
+    if (_activeDragSource != null && !identical(_activeDragSource, source)) {
+      return;
+    }
+    _activeDragSource = source;
     widget.controller.stopAnimation();
     if (_dismissCommitInFlight) {
       _dismissToken++;
@@ -203,7 +250,8 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
     }
     _dismissCtrl.stop();
     _verticalModeLocked = false;
-    _dismissingMini = _dismissCtrl.value > 0.005;
+    _dismissingMini =
+        widget.controller.isCollapsed && _dismissCtrl.value > 0.005;
     if (_dismissingMini) _verticalModeLocked = true;
     _pendingDy = 0.0;
     _dragStartGlobalY = details.globalPosition.dy;
@@ -211,7 +259,8 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
     _dragStartDismiss = _dismissCtrl.value;
   }
 
-  void _onDragUpdate(DragUpdateDetails details) {
+  void _onDragUpdateFor(Object source, DragUpdateDetails details) {
+    if (!identical(_activeDragSource, source)) return;
     final dy = details.delta.dy;
     final globalY = details.globalPosition.dy;
     final totalDy = globalY - _dragStartGlobalY;
@@ -255,8 +304,6 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
       // buttons never bounce the sheet or clip the bottom mode icons.
       if (widget.controller.isExpanded) {
         if (totalDy <= 0.0) {
-          _verticalModeLocked = true;
-          _dismissingMini = false;
           _pendingDy = 0.0;
           return;
         }
@@ -326,39 +373,47 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
     );
   }
 
-  void _onDragEnd(DragEndDetails details) {
+  void _onDragEndFor(Object source, DragEndDetails details) {
+    if (!identical(_activeDragSource, source)) return;
+    _activeDragSource = null;
     final velocity = details.primaryVelocity ?? 0.0;
-    if (_dismissingMini) {
-      _dismissingMini = false;
-      _verticalModeLocked = false;
-      _pendingDy = 0.0;
+    final wasDismissing = _dismissingMini;
+    _dismissingMini = false;
+    _verticalModeLocked = false;
+    _pendingDy = 0.0;
+    if (wasDismissing) {
       if (velocity > 350.0 || _dismissCtrl.value > 0.35) {
         _animateDismissToStop(velocity: velocity);
       } else {
         _animateDismissBack();
       }
+      if (widget.controller.value > 0.001 &&
+          widget.controller.value < 0.999) {
+        widget.controller.handleDragEnd(0.0);
+      }
       return;
     }
-    _verticalModeLocked = false;
-    _pendingDy = 0.0;
     if (_dismissCtrl.value > 0.001) {
       _animateDismissBack();
     }
     widget.controller.handleDragEnd(velocity);
   }
 
-  void _onDragCancel() {
+  void _onDragCancelFor(Object source) {
+    if (!identical(_activeDragSource, source)) return;
+    _activeDragSource = null;
+    final wasDismissing = _dismissingMini;
+    _dismissingMini = false;
     _verticalModeLocked = false;
     _pendingDy = 0.0;
-    if (_dismissingMini) {
-      _dismissingMini = false;
+    if (wasDismissing) {
       _animateDismissBack();
-      return;
-    }
-    if (_dismissCtrl.value > 0.001) {
+    } else if (_dismissCtrl.value > 0.001) {
       _animateDismissBack();
     }
-    widget.controller.handleDragEnd(0.0);
+    if (widget.controller.value > 0.001 && widget.controller.value < 0.999) {
+      widget.controller.handleDragEnd(0.0);
+    }
   }
 
   @override
@@ -458,46 +513,38 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
           // locks at fullRect before Now Playing controls begin fading in
           // (and reverses cleanly: controls vanish first over [1.0, 0.74] so
           // the descending artwork never overlaps title/artist text).
+          // One unified easeInOutCubic + C-infinity right-edge soft clamp keeps
+          // both opening and closing buttery smooth with zero speed kink.
           final artP = PlayerSheetController.intervalOf(t, 0.0, 0.74);
-          final artSizeT = Curves.easeInOutCubic.transform(
-            PlayerSheetController.intervalOf(artP, 0.0, 0.94),
-          );
-          final artXT = Curves.easeInOutCubic.transform(
-            PlayerSheetController.intervalOf(artP, 0.04, 1.0),
-          );
-          final artYT = Curves.easeInOutCubic.transform(
-            PlayerSheetController.intervalOf(artP, 0.0, 0.96),
-          );
-          final arcPhase = Curves.easeInOut.transform(artP);
-          final arc = math.sin(arcPhase * math.pi);
+          final artEased = Curves.easeInOutCubic.transform(artP);
+          final arc = math.sin(artP * math.pi);
 
-          final artW = ui.lerpDouble(miniRect.width, fullRect.width, artSizeT)!;
-          final artH = ui.lerpDouble(miniRect.height, fullRect.height, artSizeT)!;
+          final artW = ui.lerpDouble(miniRect.width, fullRect.width, artEased)!;
+          final artH =
+              ui.lerpDouble(miniRect.height, fullRect.height, artEased)!;
           final baseCx = ui.lerpDouble(
             miniRect.center.dx,
             fullRect.center.dx,
-            artXT,
+            artEased,
           )!;
           final baseCy = ui.lerpDouble(
             miniRect.center.dy,
             fullRect.center.dy,
-            artYT,
+            artEased,
           )!;
-          // Swing gracefully out through the right side (mirroring the curved
-          // Lyrics/Queue arc morph) while guaranteeing the card stays safely
-          // inside the viewport right edge at every frame.
-          final desiredSwing = math.min(screenW * 0.34, 136.0);
-          final roomRight = math.max(
+          final desiredSwing = math.min(screenW * 0.38, 152.0);
+          final rightRoom = math.max(
             0.0,
             (screenW - 18.0) - (baseCx + artW * 0.5),
           );
-          final swingRight = arc * math.min(desiredSwing, roomRight);
+          final swingRight =
+              arc * (desiredSwing * rightRoom / (desiredSwing + rightRoom + 1.0));
           final baseArtRect = Rect.fromCenter(
             center: Offset(baseCx + swingRight, baseCy),
             width: artW,
             height: artH,
           );
-          final tiltAngle = 0.055 * arc;
+          final tiltAngle = 0.048 * arc;
           final artDx = t <= 0.02
               ? (widget.miniHorizontalOffset?.value ?? 0.0)
               : (widget.fullHorizontalOffset?.value ?? 0.0) * t;
@@ -559,10 +606,12 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
               child: GestureDetector(
                 behavior: HitTestBehavior.opaque,
                 dragStartBehavior: DragStartBehavior.down,
-                onVerticalDragStart: _onDragStart,
-                onVerticalDragUpdate: _onDragUpdate,
-                onVerticalDragEnd: _onDragEnd,
-                onVerticalDragCancel: _onDragCancel,
+                onVerticalDragStart: (d) =>
+                    _onDragStartFor(_fullDragSource, d),
+                onVerticalDragUpdate: (d) =>
+                    _onDragUpdateFor(_fullDragSource, d),
+                onVerticalDragEnd: (d) => _onDragEndFor(_fullDragSource, d),
+                onVerticalDragCancel: () => _onDragCancelFor(_fullDragSource),
                 child: widget.nowPlaying,
               ),
             ),
@@ -591,10 +640,14 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
                     child: GestureDetector(
                       behavior: HitTestBehavior.opaque,
                       dragStartBehavior: DragStartBehavior.down,
-                      onVerticalDragStart: _onDragStart,
-                      onVerticalDragUpdate: _onDragUpdate,
-                      onVerticalDragEnd: _onDragEnd,
-                      onVerticalDragCancel: _onDragCancel,
+                      onVerticalDragStart: (d) =>
+                          _onDragStartFor(_miniDragSource, d),
+                      onVerticalDragUpdate: (d) =>
+                          _onDragUpdateFor(_miniDragSource, d),
+                      onVerticalDragEnd: (d) =>
+                          _onDragEndFor(_miniDragSource, d),
+                      onVerticalDragCancel: () =>
+                          _onDragCancelFor(_miniDragSource),
                       child: DecoratedBox(
                         decoration: BoxDecoration(
                           borderRadius: BorderRadius.circular(18.0),
@@ -698,27 +751,33 @@ class _PlayerMorphHostState extends State<PlayerMorphHost>
           // Fixed z-order & fixed keyed slots ensure zero remounts mid-drag,
           // keep full-screen Now Playing unclipped edge-to-edge, and keep the
           // dismissing mini pill + artwork tucked behind the bottom nav bar.
-          return Stack(
-            key: widget.rectTracker.hostKey,
-            fit: StackFit.expand,
-            children: [
-              if (scrimAlpha > 0.002)
-                Positioned.fill(
-                  key: const ValueKey('morph-scrim'),
-                  child: IgnorePointer(
-                    ignoring: t < 0.05,
-                    child: ColoredBox(
-                      color: Colors.black.withValues(alpha: scrimAlpha),
+          return Listener(
+            behavior: HitTestBehavior.translucent,
+            onPointerDown: _onPointerDown,
+            onPointerUp: _onPointerUpOrCancel,
+            onPointerCancel: _onPointerUpOrCancel,
+            child: Stack(
+              key: widget.rectTracker.hostKey,
+              fit: StackFit.expand,
+              children: [
+                if (scrimAlpha > 0.002)
+                  Positioned.fill(
+                    key: const ValueKey('morph-scrim'),
+                    child: IgnorePointer(
+                      ignoring: t < 0.05,
+                      child: ColoredBox(
+                        color: Colors.black.withValues(alpha: scrimAlpha),
+                      ),
                     ),
-                  ),
-                )
-              else
-                const SizedBox.shrink(key: ValueKey('morph-scrim')),
-              nowPlayingNode,
-              miniPillNode,
-              artworkNode,
-              navBarNode,
-            ],
+                  )
+                else
+                  const SizedBox.shrink(key: ValueKey('morph-scrim')),
+                nowPlayingNode,
+                miniPillNode,
+                artworkNode,
+                navBarNode,
+              ],
+            ),
           );
         },
       ),

@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart';
+
 import 'services/extension_health.dart';
 import 'services/extension_manager.dart';
 import 'services/provider_router.dart';
@@ -18,6 +20,7 @@ class BackendClient {
   BackendClient.fromManager(this.manager);
 
   List<ExtensionInfo> get extensions => manager.extensions;
+  ValueListenable<int> get revision => manager.revision;
   String? get primaryExtensionName => manager.legacyPrimaryName;
   Map<String, String> get startupErrors => manager.startupErrors;
   Map<String, RegistryFetchResult> get registries => manager.registries;
@@ -201,8 +204,16 @@ class BackendClient {
   Future<ExtensionInfo?> setExtensionEnabled(String name, bool enabled) =>
       manager.setEnabled(name, enabled);
 
-  Future<bool> uninstallExtension(String name, {bool deleteData = false}) =>
-      manager.uninstallExtension(name, deleteData: deleteData);
+  Future<bool> uninstallExtension(
+    String name, {
+    bool deleteData = false,
+    bool recordDismissal = true,
+  }) =>
+      manager.uninstallExtension(
+        name,
+        deleteData: deleteData,
+        recordDismissal: recordDismissal,
+      );
 
   Future<RegistryFetchResult> refreshRegistry(String url) =>
       manager.refreshRegistry(url);
@@ -215,12 +226,26 @@ class BackendClient {
     required RegistryEntryInfo entry,
     List<String> publicKeys = const [],
     String minTrust = 'checksum',
+    bool clearDismissed = true,
   }) {
     return manager.installFromRegistry(
       registryUrl: registryUrl,
       entry: entry,
       publicKeys: publicKeys,
       minTrust: minTrust,
+      clearDismissed: clearDismissed,
+    );
+  }
+
+  Future<RegistrySyncSummary> syncDefaultRegistry({
+    String url = kDefaultExtensionRegistryUrl,
+    bool autoInstallMissing = true,
+    void Function(String status)? onStatus,
+  }) {
+    return manager.syncDefaultRegistry(
+      url: url,
+      autoInstallMissing: autoInstallMissing,
+      onStatus: onStatus,
     );
   }
 

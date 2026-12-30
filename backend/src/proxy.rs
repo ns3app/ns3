@@ -293,7 +293,31 @@ pub fn refresh_pool(
     country_override: Option<&str>,
     max_candidates: Option<usize>,
 ) -> Result<Value> {
+    refresh_pool_inner(country_override, max_candidates, false)
+}
+
+fn refresh_pool_inner(
+    country_override: Option<&str>,
+    max_candidates: Option<usize>,
+    only_if_stale: bool,
+) -> Result<Value> {
     let _guard = refresh_lock().lock().unwrap_or_else(|e| e.into_inner());
+
+    if only_if_stale {
+        let s = read_state();
+        if s.config.mode != ProxyMode::Free {
+            return Ok(status());
+        }
+        let stale = s.pool.is_empty()
+            || s.last_refreshed_instant
+                .is_none_or(|t| t.elapsed() >= POOL_TTL);
+        let cooled = s
+            .last_refresh_attempt
+            .is_none_or(|t| t.elapsed() >= FAILED_REFRESH_COOLDOWN);
+        if !stale || !cooled {
+            return Ok(status());
+        }
+    }
 
     let country = match country_override {
         Some(raw) => {
@@ -320,6 +344,9 @@ pub fn refresh_pool(
 
     {
         let mut s = write_state();
+        if s.config.country != country {
+            return Ok(status());
+        }
         s.raw_candidate_count = raw_count;
         s.tested_count = tested_count;
         s.sources = sources;
@@ -419,7 +446,7 @@ pub fn prepare_routing() -> RoutingSnapshot {
     };
 
     if needs_refresh {
-        let _ = refresh_pool(None, None);
+        let _ = refresh_pool_inner(None, None, true);
     }
 
     let mut s = write_state();
@@ -462,7 +489,8 @@ pub fn mark_proxy_failed(proxy_url: &str, error: &str) {
     let mut s = write_state();
     s.cooldown_until
         .insert(proxy_url.to_string(), Instant::now() + BAD_PROXY_COOLDOWN);
-    s.last_error = Some(format!("{}: {}", redact_proxy_url(proxy_url), error));
+    let safe_err = error.replace(proxy_url, &redact_proxy_url(proxy_url));
+    s.last_error = Some(format!("{}: {}", redact_proxy_url(proxy_url), safe_err));
     if s.active_proxy.as_ref().is_some_and(|p| p.url == proxy_url) {
         s.active_proxy = None;
     }
@@ -479,11 +507,41 @@ pub fn mark_proxy_ok(candidate: &ProxyCandidate) {
 /* FreeProxy source scraping (adapted from CharlesPikachu/freeproxy, Apache2) */
 /* -------------------------------------------------------------------------- */
 
+const MAX_LIST_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_bounded_text(resp: reqwest::blocking::Response, limit: usize) -> Result<String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    resp.take(limit as u64 + 1).read_to_end(&mut buf)?;
+    if buf.len() > limit {
+        return Err(Ns3Error::new("proxy list response exceeds size limit"));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn read_bounded_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::blocking::Response,
+    limit: usize,
+) -> Result<T> {
+    let text = read_bounded_text(resp, limit)?;
+    serde_json::from_str(&text).map_err(|e| Ns3Error::new(format!("invalid proxy JSON: {e}")))
+}
+
 fn build_direct_probe_client(timeout: Duration) -> Result<reqwest::blocking::Client> {
     let tls = tls_client_config()?;
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        if attempt.url().scheme() != "https" {
+            return attempt.error("non-https redirect refused");
+        }
+        attempt.follow()
+    });
     Ok(reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(timeout)
+        .redirect(redirect_policy)
         .tls_backend_preconfigured(tls)
         .user_agent("Mozilla/5.0 (Linux; Android 14) ns3/1.0")
         .build()?)
@@ -564,7 +622,8 @@ fn fetch_all_sources(country_filter: &str) -> (Vec<ProxyCandidate>, Vec<SourceFe
 
 fn fetch_proxyscrape(client: &reqwest::blocking::Client) -> Result<Vec<ProxyCandidate>> {
     let url = "https://api.proxyscrape.com/v4/free-proxy-list/get?request=get_proxies&proxy_format=protocolipport&format=json&limit=200";
-    let body: Value = client.get(url).send()?.error_for_status()?.json()?;
+    let resp = client.get(url).send()?.error_for_status()?;
+    let body: Value = read_bounded_json(resp, MAX_LIST_BYTES)?;
     let mut out = Vec::new();
     let Some(items) = body.get("proxies").and_then(Value::as_array) else {
         return Ok(out);
@@ -620,7 +679,7 @@ fn fetch_proxifly(client: &reqwest::blocking::Client) -> Result<Vec<ProxyCandida
     ] {
         match client.get(url).send().and_then(|r| r.error_for_status()) {
             Ok(resp) => {
-                if let Ok(items) = resp.json::<Vec<Value>>() {
+                if let Ok(items) = read_bounded_json::<Vec<Value>>(resp, MAX_LIST_BYTES) {
                     for item in items.into_iter().take(150) {
                         let scheme = item
                             .get("protocol")
@@ -658,7 +717,8 @@ fn fetch_proxifly(client: &reqwest::blocking::Client) -> Result<Vec<ProxyCandida
 
 fn fetch_geonode(client: &reqwest::blocking::Client) -> Result<Vec<ProxyCandidate>> {
     let url = "https://proxylist.geonode.com/api/proxy-list?limit=150&page=1&sort_by=lastChecked&sort_type=desc";
-    let body: Value = client.get(url).send()?.error_for_status()?.json()?;
+    let resp = client.get(url).send()?.error_for_status()?;
+    let body: Value = read_bounded_json(resp, MAX_LIST_BYTES)?;
     let mut out = Vec::new();
     let Some(items) = body.get("data").and_then(Value::as_array) else {
         return Ok(out);
@@ -752,7 +812,7 @@ fn fetch_plain_lists(
     for (scheme, url, supports_https) in lists {
         match client.get(*url).send().and_then(|r| r.error_for_status()) {
             Ok(resp) => {
-                if let Ok(text) = resp.text() {
+                if let Ok(text) = read_bounded_text(resp, MAX_LIST_BYTES) {
                     let mut count = 0usize;
                     for line in text.lines() {
                         if count >= 120 {
@@ -1013,7 +1073,7 @@ pub fn redact_proxy_url(raw: &str) -> String {
         return String::new();
     }
     let Ok(mut parsed) = Url::parse(raw) else {
-        return raw.to_string();
+        return "<invalid-proxy-url>".to_string();
     };
     if !parsed.username().is_empty() || parsed.password().is_some() {
         let _ = parsed.set_username("***");

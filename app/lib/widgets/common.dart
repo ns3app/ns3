@@ -159,17 +159,20 @@ class BigHeader extends StatelessWidget {
           );
         }
 
+        final panel = ColoredBox(
+          color: tint.withValues(alpha: alpha),
+          child: content,
+        );
         return SizedBox(
           height: height,
-          child: ClipRect(
-            child: BackdropFilter(
-              filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-              child: Container(
-                color: tint.withValues(alpha: alpha),
-                child: content,
-              ),
-            ),
-          ),
+          child: t <= 0.004
+              ? panel
+              : ClipRect(
+                  child: BackdropFilter.grouped(
+                    filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                    child: panel,
+                  ),
+                ),
         );
       },
     );

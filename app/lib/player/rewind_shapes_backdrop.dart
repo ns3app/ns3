@@ -490,6 +490,390 @@ List<_ShapeGeo> _layoutNonOverlappingGeos(double w, double h) {
   return geos;
 }
 
+/// One freely roaming, bouncing shape inside [RewindShapePhysics].
+class RewindShapeBody {
+  final int idx;
+  final RewindShapeKind kind;
+  double size;
+  double maxRadius;
+  Offset pos;
+  Offset vel;
+  double minSpeed;
+  double maxSpeed;
+  final double spinRate;
+  final double breatheRate;
+  final double phaseOffset;
+
+  RewindShapeBody({
+    required this.idx,
+    required this.kind,
+    required this.size,
+    required this.maxRadius,
+    required this.pos,
+    required this.vel,
+    required this.minSpeed,
+    required this.maxSpeed,
+    required this.spinRate,
+    required this.breatheRate,
+    required this.phaseOffset,
+  });
+
+  double get mass => math.max(1.0, maxRadius * maxRadius);
+}
+
+/// Smooth elastic 2D physics simulation for the 4 Now Playing background
+/// shapes: each shape roams freely across the entire viewport, bounces off all
+/// 4 screen edges, and bounces elastically off other shapes with strict
+/// non-overlapping separation at every frame.
+class RewindShapePhysics {
+  static const double breatheAmp = 0.055;
+  static const double minGap = 6.0;
+  static const List<RewindShapeKind> _kinds = [
+    RewindShapeKind.softBurst,
+    RewindShapeKind.cookie12Sided,
+    RewindShapeKind.cookie9Sided,
+    RewindShapeKind.softBurst,
+  ];
+  static const List<double> _spinRates = [0.18, -0.16, 0.36, -0.44];
+  static const List<double> _breatheRates = [0.62, 0.54, 0.86, 0.78];
+  static const List<double> _phases = [0.0, 1.4, 2.7, 4.1];
+  static const List<Offset> _initialNormPos = [
+    Offset(0.76, 0.16),
+    Offset(0.24, 0.84),
+    Offset(0.80, 0.74),
+    Offset(0.20, 0.28),
+  ];
+  static const List<Offset> _initialDirs = [
+    Offset(-0.74, 0.67),
+    Offset(0.78, -0.63),
+    Offset(-0.56, -0.83),
+    Offset(0.84, 0.54),
+  ];
+  static const List<double> _baseSpeeds = [19.0, 23.0, 32.0, 36.0];
+
+  Size _size = Size.zero;
+  List<RewindShapeBody> _bodies = const [];
+
+  Size get size => _size;
+  List<RewindShapeBody> get bodies => _bodies;
+
+  void ensureSize(Size nextSize) {
+    final w = math.max(1.0, nextSize.width);
+    final h = math.max(1.0, nextSize.height);
+    if (_bodies.isNotEmpty &&
+        (_size.width - w).abs() < 0.5 &&
+        (_size.height - h).abs() < 0.5) {
+      return;
+    }
+
+    final short = math.min(w, h);
+    final rawSizes = [
+      (short * 0.62).clamp(84.0, 250.0),
+      (short * 0.48).clamp(70.0, 195.0),
+      (short * 0.23).clamp(44.0, 96.0),
+      (short * 0.15).clamp(32.0, 62.0),
+    ];
+
+    // Ensure every shape fits comfortably inside both dimensions and the 4
+    // shapes leave roaming space without crowding on compact screens.
+    var scale = 1.0;
+    for (var iter = 0; iter < 20; iter++) {
+      final largestD = rawSizes[0] * scale * (1.0 + breatheAmp);
+      final fitsEdges = largestD <= math.min(w, h) * 0.74;
+      final totalArea = rawSizes.fold<double>(
+        0.0,
+        (sum, s) {
+          final r = s * scale * 0.5 * (1.0 + breatheAmp) + minGap * 0.5;
+          return sum + math.pi * r * r;
+        },
+      );
+      final fitsArea = totalArea <= w * h * 0.48;
+      if (fitsEdges && fitsArea) break;
+      scale *= 0.90;
+    }
+
+    final speedScale = (short / 390.0).clamp(0.75, 1.35);
+    final hadBodies = _bodies.isNotEmpty && _size.width > 0 && _size.height > 0;
+    final prevW = _size.width;
+    final prevH = _size.height;
+    _size = Size(w, h);
+
+    if (!hadBodies) {
+      _bodies = List<RewindShapeBody>.generate(4, (i) {
+        final s = rawSizes[i] * scale;
+        final maxR = s * 0.5 * (1.0 + breatheAmp);
+        final speed = _baseSpeeds[i] * speedScale;
+        final dir = _initialDirs[i];
+        final dirLen = math.max(1e-4, dir.distance);
+        return RewindShapeBody(
+          idx: i,
+          kind: _kinds[i],
+          size: s,
+          maxRadius: maxR,
+          pos: Offset(
+            (_initialNormPos[i].dx * w).clamp(maxR, math.max(maxR, w - maxR)),
+            (_initialNormPos[i].dy * h).clamp(maxR, math.max(maxR, h - maxR)),
+          ),
+          vel: Offset(dir.dx / dirLen * speed, dir.dy / dirLen * speed),
+          minSpeed: speed * 0.78,
+          maxSpeed: speed * 1.45,
+          spinRate: _spinRates[i],
+          breatheRate: _breatheRates[i],
+          phaseOffset: _phases[i],
+        );
+      }, growable: false);
+    } else {
+      for (var i = 0; i < _bodies.length; i++) {
+        final b = _bodies[i];
+        final s = rawSizes[i] * scale;
+        final maxR = s * 0.5 * (1.0 + breatheAmp);
+        final speed = _baseSpeeds[i] * speedScale;
+        b.size = s;
+        b.maxRadius = maxR;
+        b.minSpeed = speed * 0.78;
+        b.maxSpeed = speed * 1.45;
+        b.pos = Offset(
+          b.pos.dx / prevW * w,
+          b.pos.dy / prevH * h,
+        );
+      }
+    }
+
+    _resolveCollisionsAndWalls();
+  }
+
+  void step(double dt) {
+    if (_bodies.isEmpty || _size.isEmpty) return;
+    final safeDt = dt.clamp(0.0, 0.05);
+    if (safeDt <= 0.0) return;
+
+    for (final b in _bodies) {
+      b.pos += b.vel * safeDt;
+    }
+    _resolveCollisionsAndWalls();
+    for (final b in _bodies) {
+      final speed = b.vel.distance;
+      if (speed < 1e-4) {
+        final dir = _initialDirs[b.idx];
+        final len = math.max(1e-4, dir.distance);
+        b.vel = Offset(dir.dx / len * b.minSpeed, dir.dy / len * b.minSpeed);
+      } else if (speed < b.minSpeed) {
+        b.vel = b.vel * (b.minSpeed / speed);
+      } else if (speed > b.maxSpeed) {
+        b.vel = b.vel * (b.maxSpeed / speed);
+      }
+    }
+  }
+
+  void _resolveCollisionsAndWalls() {
+    final w = _size.width;
+    final h = _size.height;
+    final count = _bodies.length;
+
+    for (var pass = 0; pass < 3; pass++) {
+      // 1. Elastic wall bounces keeping every shape cleanly inside the screen.
+      for (final b in _bodies) {
+        final r = b.maxRadius;
+        final maxX = math.max(r, w - r);
+        final maxY = math.max(r, h - r);
+        var x = b.pos.dx;
+        var y = b.pos.dy;
+        var vx = b.vel.dx;
+        var vy = b.vel.dy;
+
+        if (x < r) {
+          x = r;
+          vx = vx.abs();
+        } else if (x > maxX) {
+          x = maxX;
+          vx = -vx.abs();
+        }
+        if (y < r) {
+          y = r;
+          vy = vy.abs();
+        } else if (y > maxY) {
+          y = maxY;
+          vy = -vy.abs();
+        }
+        b.pos = Offset(x, y);
+        b.vel = Offset(vx, vy);
+      }
+
+      // 2. Pairwise elastic collisions + positional separation (zero overlap).
+      for (var i = 0; i < count; i++) {
+        final a = _bodies[i];
+        for (var j = i + 1; j < count; j++) {
+          final b = _bodies[j];
+          final minDist = a.maxRadius + b.maxRadius + minGap;
+          final delta = b.pos - a.pos;
+          final dist = delta.distance;
+          if (dist >= minDist) continue;
+
+          final nx = dist > 1e-4 ? delta.dx / dist : 1.0;
+          final ny = dist > 1e-4 ? delta.dy / dist : 0.0;
+          final invMa = 1.0 / a.mass;
+          final invMb = 1.0 / b.mass;
+          final invSum = invMa + invMb;
+          final overlap = minDist - dist;
+
+          // Push apart inversely proportional to mass so pairs never overlap.
+          a.pos -= Offset(nx * overlap * (invMa / invSum),
+              ny * overlap * (invMa / invSum));
+          b.pos += Offset(nx * overlap * (invMb / invSum),
+              ny * overlap * (invMb / invSum));
+
+          // Only apply velocity impulse while approaching.
+          if (pass == 0) {
+            final rvx = b.vel.dx - a.vel.dx;
+            final rvy = b.vel.dy - a.vel.dy;
+            final velAlongNormal = rvx * nx + rvy * ny;
+            if (velAlongNormal < 0.0) {
+              final impulse = (-2.0 * velAlongNormal) / invSum;
+              a.vel -= Offset(nx * impulse * invMa, ny * impulse * invMa);
+              b.vel += Offset(nx * impulse * invMb, ny * impulse * invMb);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Single-pass painter for the free-roaming bouncing Now Playing shapes.
+/// Zero horizontal slide/kick on song change — shapes only drift, bounce off
+/// edges and each other, and smoothly rotate slightly extra in place.
+class RewindRoamingShapesPainter extends CustomPainter {
+  final RewindBackdropPalette palette;
+  final RewindShapePhysics physics;
+  final double elapsedSeconds;
+  final double spinOffset;
+
+  const RewindRoamingShapesPainter({
+    required this.palette,
+    required this.physics,
+    required this.elapsedSeconds,
+    required this.spinOffset,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    physics.ensureSize(size);
+
+    final paint = Paint()
+      ..style = PaintingStyle.fill
+      ..isAntiAlias = true;
+
+    paint.color = palette.background;
+    canvas.drawRect(Offset.zero & size, paint);
+
+    final shapeColors = palette.resolvedShapeColors;
+    for (final b in physics.bodies) {
+      final color = shapeColors[b.idx];
+      if (color.a <= 0.002) continue;
+      final rot = elapsedSeconds * b.spinRate + spinOffset * 0.72;
+      final scale = 1.0 +
+          RewindShapePhysics.breatheAmp *
+              math.sin(elapsedSeconds * b.breatheRate + b.phaseOffset);
+      final outerR = b.size * 0.5 * scale;
+      paint.color = color;
+
+      canvas
+        ..save()
+        ..translate(b.pos.dx, b.pos.dy)
+        ..rotate(rot)
+        ..scale(outerR, outerR)
+        ..drawPath(ExpressiveShapePainter._unitPathFor(b.kind), paint)
+        ..restore();
+    }
+  }
+
+  @override
+  bool shouldRepaint(RewindRoamingShapesPainter oldDelegate) =>
+      oldDelegate.elapsedSeconds != elapsedSeconds ||
+      oldDelegate.spinOffset != spinOffset ||
+      !oldDelegate.palette.sameAs(palette);
+}
+
+/// Exposes the computed resting bounding boxes of the 4 shapes for a given
+/// viewport size so layout tests can verify strict pairwise non-overlap.
+@visibleForTesting
+List<Rect> debugRewindShapeBounds(Size size) {
+  final geos = _layoutNonOverlappingGeos(
+    math.max(1.0, size.width),
+    math.max(1.0, size.height),
+  );
+  return [
+    for (final s in geos)
+      Rect.fromCenter(center: s.baseCenter, width: s.size, height: s.size),
+  ];
+}
+
+/// Paints the flat tonal backdrop and all 4 orbiting Material 3 Expressive
+/// shapes in a single canvas pass (zero nested `Transform` / `RepaintBoundary`
+/// layers so sibling `Opacity`/`Visibility` changes can never glitch or cull
+/// individual shapes on the GPU compositor).
+class RewindShapesCanvasPainter extends CustomPainter {
+  final RewindBackdropPalette palette;
+  final double elapsedSeconds;
+  final double spinOffset;
+  final double leanProgress;
+
+  const RewindShapesCanvasPainter({
+    required this.palette,
+    required this.elapsedSeconds,
+    required this.spinOffset,
+    required this.leanProgress,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    final w = math.max(1.0, size.width);
+    final h = math.max(1.0, size.height);
+    final paint = Paint()
+      ..style = PaintingStyle.fill
+      ..isAntiAlias = true;
+
+    paint.color = palette.background;
+    canvas.drawRect(Offset.zero & size, paint);
+
+    final shapeColors = palette.resolvedShapeColors;
+    final geos = _layoutNonOverlappingGeos(w, h);
+    // Uniform horizontal lean keeps pairwise distances invariant even at peak
+    // slide-next transition so shapes never collide mid-skip.
+    final leanDx = -leanProgress * math.min(w, h) * 0.055;
+
+    for (final s in geos) {
+      final color = shapeColors[s.idx];
+      if (color.a <= 0.002) continue;
+      final orbitPhase = elapsedSeconds * s.orbitRate + s.phaseOffset;
+      final dx = math.sin(orbitPhase) * s.orbit.dx + leanDx;
+      final dy = math.cos(orbitPhase * 0.87) * s.orbit.dy;
+      final rot = elapsedSeconds * s.spinRate + spinOffset * 0.5;
+      final scale = 1.0 +
+          0.075 * math.sin(elapsedSeconds * s.breatheRate + s.phaseOffset);
+      final outerR = s.size * 0.5 * scale;
+      paint.color = color;
+
+      canvas
+        ..save()
+        ..translate(s.baseCenter.dx + dx, s.baseCenter.dy + dy)
+        ..rotate(rot)
+        ..scale(outerR, outerR)
+        ..drawPath(ExpressiveShapePainter._unitPathFor(s.kind), paint)
+        ..restore();
+    }
+  }
+
+  @override
+  bool shouldRepaint(RewindShapesCanvasPainter oldDelegate) =>
+      oldDelegate.elapsedSeconds != elapsedSeconds ||
+      oldDelegate.spinOffset != spinOffset ||
+      oldDelegate.leanProgress != leanProgress ||
+      !oldDelegate.palette.sameAs(palette);
+}
+
 /// Renders 4 orbiting Material 3 Expressive Rewind shapes over
 /// a flat tonal background (zero blur) using continuous monotonic phase time so
 /// the orbit, spin, and breathing loop endlessly with zero seam or snapback,
@@ -502,7 +886,6 @@ class _RewindShapesCanvas extends StatelessWidget {
   final List<Path> sharedPaths;
 
   const _RewindShapesCanvas({
-    super.key,
     required this.palette,
     required this.elapsedSeconds,
     required this.spinOffset,
@@ -512,69 +895,15 @@ class _RewindShapesCanvas extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final shapeColors = palette.resolvedShapeColors;
     return ClipRect(
-      child: ColoredBox(
-        color: palette.background,
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final w = math.max(1.0, constraints.maxWidth);
-            final h = math.max(1.0, constraints.maxHeight);
-            final geos = _layoutNonOverlappingGeos(w, h);
-            // Uniform horizontal lean keeps pairwise distances invariant even
-            // at peak slide-next transition so shapes never collide mid-skip.
-            final leanDx = -leanProgress * math.min(w, h) * 0.055;
-
-            return Stack(
-              fit: StackFit.expand,
-              children: [
-                for (final s in geos)
-                  Positioned(
-                    key: ValueKey('rw-shape-${s.idx}'),
-                    left: s.baseCenter.dx - s.size * 0.5,
-                    top: s.baseCenter.dy - s.size * 0.5,
-                    width: s.size,
-                    height: s.size,
-                    child: Transform(
-                      alignment: Alignment.center,
-                      transform: Matrix4.identity()
-                        ..translateByDouble(
-                          math.sin(elapsedSeconds * s.orbitRate + s.phaseOffset) *
-                                  s.orbit.dx +
-                              leanDx,
-                          math.cos((elapsedSeconds * s.orbitRate + s.phaseOffset) *
-                                  0.87) *
-                              s.orbit.dy,
-                          0.0,
-                          1.0,
-                        )
-                        ..rotateZ(elapsedSeconds * s.spinRate + spinOffset * 0.5)
-                        ..scaleByDouble(
-                          1.0 +
-                              0.075 *
-                                  math.sin(elapsedSeconds * s.breatheRate +
-                                      s.phaseOffset),
-                          1.0 +
-                              0.075 *
-                                  math.sin(elapsedSeconds * s.breatheRate +
-                                      s.phaseOffset),
-                          1.0,
-                          1.0,
-                        ),
-                      child: RepaintBoundary(
-                        child: CustomPaint(
-                          painter: ExpressiveShapePainter(
-                            kind: s.kind,
-                            color: shapeColors[s.idx],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            );
-          },
+      child: CustomPaint(
+        painter: RewindShapesCanvasPainter(
+          palette: palette,
+          elapsedSeconds: elapsedSeconds,
+          spinOffset: spinOffset,
+          leanProgress: leanProgress,
         ),
+        child: const SizedBox.expand(),
       ),
     );
   }
@@ -658,7 +987,16 @@ class _RewindPagedShapesBackdropState extends State<RewindPagedShapesBackdrop>
         child: AnimatedBuilder(
           animation: _merged,
           builder: (context, _) {
-            final last = math.max(0, widget.palettes.length - 1);
+            if (widget.palettes.isEmpty) {
+              return _RewindShapesCanvas(
+                palette: RewindBackdropPalette.fallback,
+                elapsedSeconds: _running ? _time.value : 0.0,
+                spinOffset: 0.0,
+                leanProgress: 0.0,
+                sharedPaths: _paths,
+              );
+            }
+            final last = widget.palettes.length - 1;
             final page = _page.clamp(0.0, last.toDouble());
             final from = page.floor();
             final to = math.min(from + 1, last);
@@ -683,12 +1021,12 @@ class _RewindPagedShapesBackdropState extends State<RewindPagedShapesBackdrop>
 }
 
 /// Now Playing background using Material 3 Expressive Rewind
-/// screens (flat tonal color + 4 endlessly orbiting scalloped/burst shapes,
-/// zero blur).
+/// shapes (flat tonal color + 4 freely roaming, non-overlapping scalloped/burst
+/// shapes that bounce softly off screen edges and each other, zero blur).
 ///
-/// Whenever [trackId] changes, the background cross-fades to the new track's
-/// artwork-derived tonal palette while all 4 shapes rotate by `±0.5 rad` and
-/// lean horizontally just like advancing to the next/previous Rewind slide.
+/// Whenever [trackId] changes (next or previous), the background cross-fades to
+/// the new track's artwork-derived tonal palette while all 4 shapes gently
+/// rotate forward in place with zero sideways/backwards jump.
 class RewindNowPlayingBackground extends StatefulWidget {
   final String trackId;
   final String artworkUrl;
@@ -731,13 +1069,12 @@ class _RewindNowPlayingBackgroundState extends State<RewindNowPlayingBackground>
     _ambientTime,
     _switchCtrl,
   ]);
-  final List<Path> _paths = List<Path>.generate(4, (_) => Path());
+  final RewindShapePhysics _physics = RewindShapePhysics();
 
   RewindBackdropPalette _fromPalette = RewindBackdropPalette.fallback;
   RewindBackdropPalette _toPalette = RewindBackdropPalette.fallback;
   double _fromSpinPage = 0.0;
   double _toSpinPage = 0.0;
-  double _activeDirection = 1.0;
   String _requestedUrl = '';
   Color _fallbackHueSource = const Color(0xFF5D76A8);
   bool _disableAnimations = false;
@@ -746,7 +1083,8 @@ class _RewindNowPlayingBackgroundState extends State<RewindNowPlayingBackground>
     final prev = _lastTick;
     _lastTick = elapsed;
     if (prev == null) return;
-    final dt = ((elapsed - prev).inMicroseconds / 1e6).clamp(0.0, 0.1);
+    final dt = ((elapsed - prev).inMicroseconds / 1e6).clamp(0.0, 0.05);
+    _physics.step(dt);
     _ambientTime.value += dt;
   }
 
@@ -785,7 +1123,7 @@ class _RewindNowPlayingBackgroundState extends State<RewindNowPlayingBackground>
     final darkenChanged = widget.darken != oldWidget.darken;
 
     if (trackChanged) {
-      _triggerSlide(direction: widget.skipDirection);
+      _triggerTrackSpin();
     }
     if (trackChanged || urlChanged || darkenChanged) {
       _loadPalette(
@@ -799,7 +1137,7 @@ class _RewindNowPlayingBackgroundState extends State<RewindNowPlayingBackground>
     }
   }
 
-  void _triggerSlide({required int direction}) {
+  void _triggerTrackSpin() {
     if (_disableAnimations) {
       _fromPalette = _toPalette;
       _fromSpinPage = _toSpinPage;
@@ -809,9 +1147,11 @@ class _RewindNowPlayingBackgroundState extends State<RewindNowPlayingBackground>
     final currentSpin = _currentSpinPage();
     _fromPalette = _currentPalette();
     _fromSpinPage = currentSpin;
-    _activeDirection = direction < 0 ? -1.0 : 1.0;
-    _toSpinPage = currentSpin + _activeDirection;
-    final instant = ArtworkPaletteExtractor.instance.peekCached(widget.artworkUrl);
+    // Always add a gentle forward round spin in place on song change — zero
+    // horizontal lean or backwards kick on next or previous skips.
+    _toSpinPage = currentSpin + 1.0;
+    final instant =
+        ArtworkPaletteExtractor.instance.peekCached(widget.artworkUrl);
     if (instant != null) {
       _toPalette = RewindBackdropPalette.fromArtworkPalette(
         instant,
@@ -842,7 +1182,21 @@ class _RewindNowPlayingBackgroundState extends State<RewindNowPlayingBackground>
         _toPalette = mapped;
       }
     }
-    if (rawUrl.isEmpty) return;
+    if (rawUrl.isEmpty) {
+      if (initial || _disableAnimations) {
+        _fromPalette = RewindBackdropPalette.fallback;
+        _toPalette = RewindBackdropPalette.fallback;
+      } else {
+        _fromPalette = _currentPalette();
+        _toPalette = RewindBackdropPalette.fallback;
+        if (animateIfChanged && !_switchCtrl.isAnimating) {
+          _fromSpinPage = _currentSpinPage();
+          _toSpinPage = _fromSpinPage;
+          _switchCtrl.forward(from: 0.0);
+        }
+      }
+      return;
+    }
     ArtworkPaletteExtractor.instance.extract(rawUrl).then((extracted) {
       if (!mounted || _requestedUrl != rawUrl) return;
       final mapped = RewindBackdropPalette.fromArtworkPalette(
@@ -913,32 +1267,38 @@ class _RewindNowPlayingBackgroundState extends State<RewindNowPlayingBackground>
   @override
   Widget build(BuildContext context) {
     final outerOpacity = widget.opacity.clamp(0.0, 1.0);
-    if (outerOpacity <= 0.005) return const SizedBox.shrink();
+    final visible = outerOpacity > 0.005;
 
     final body = RepaintBoundary(
       child: AnimatedBuilder(
         animation: _merged,
         builder: (context, _) {
           final elapsedSeconds = _disableAnimations ? 0.0 : _ambientTime.value;
-          final rawSwitch = _disableAnimations ? 1.0 : _switchCtrl.value;
-          // Smooth slide lean on song change that settles right back inside
-          // the corner frame so shapes never drift off-screen across skips.
-          final lean = _disableAnimations
-              ? 0.0
-              : _activeDirection * math.sin(rawSwitch * math.pi) * 1.15;
-          return _RewindShapesCanvas(
+          return ClipRect(
             key: const ValueKey('np-rewind-shapes-bg'),
-            palette: _currentPalette(),
-            elapsedSeconds: elapsedSeconds,
-            spinOffset: _currentSpinPage(),
-            leanProgress: lean,
-            sharedPaths: _paths,
+            child: CustomPaint(
+              painter: RewindRoamingShapesPainter(
+                palette: _currentPalette(),
+                physics: _physics,
+                elapsedSeconds: elapsedSeconds,
+                spinOffset: _currentSpinPage(),
+              ),
+              child: const SizedBox.expand(),
+            ),
           );
         },
       ),
     );
 
-    if (outerOpacity >= 0.999) return body;
-    return Opacity(opacity: outerOpacity, child: body);
+    // Keep the exact same Visibility -> Opacity -> RepaintBoundary tree across
+    // all opacity values so crossing 0.005 or 0.999 never remounts the canvas.
+    // RenderOpacity skips saveLayer completely when opacity == 1.0.
+    return Visibility(
+      visible: visible,
+      maintainSize: true,
+      maintainAnimation: true,
+      maintainState: true,
+      child: Opacity(opacity: outerOpacity, child: body),
+    );
   }
 }

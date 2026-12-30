@@ -56,7 +56,7 @@ class CoverArtwork {
       return CoverArtwork(
           bytes: data, mimeType: 'image/tiff', extension: 'tif');
     }
-    final normalized = mimeType.trim().toLowerCase();
+    final normalized = mimeType.trim().toLowerCase().split(';').first.trim();
     switch (normalized) {
       case 'image/jpeg':
       case 'image/jpg':
@@ -251,7 +251,6 @@ class DownloadEnrichmentPipeline {
         final file = File('${input.directory}${Platform.pathSeparator}$name');
         final tmp = File('${file.path}.tmp');
         await tmp.writeAsBytes(cover.bytes, flush: true);
-        if (await file.exists()) await file.delete();
         await tmp.rename(file.path);
         coverFile = name;
         storedCover = file;
@@ -339,11 +338,17 @@ Future<CoverArtwork?> fetchTrackCoverArtwork(Track track) async {
     );
     final response = await request.close().timeout(const Duration(seconds: 6));
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      await response.drain<void>().catchError((_) {});
+      await response
+          .drain<void>()
+          .timeout(const Duration(seconds: 2))
+          .catchError((_) {});
       return null;
     }
     if (response.contentLength > _maxCoverBytes) {
-      await response.drain<void>().catchError((_) {});
+      await response
+          .drain<void>()
+          .timeout(const Duration(seconds: 2))
+          .catchError((_) {});
       return null;
     }
     final builder = BytesBuilder(copy: false);

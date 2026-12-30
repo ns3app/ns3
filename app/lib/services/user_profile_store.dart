@@ -34,6 +34,7 @@ class UserProfileStore extends ChangeNotifier {
   UserProfile _profile = const UserProfile();
   bool _loaded = false;
   Future<void>? _loadFuture;
+  Future<void> _saveTail = Future<void>.value();
 
   UserProfile get profile => _profile;
   bool get loaded => _loaded;
@@ -101,6 +102,22 @@ class UserProfileStore extends ChangeNotifier {
   }
 
   Future<UserProfile> save({
+    required String name,
+    Uint8List? photo,
+    bool removePhoto = false,
+  }) {
+    final op = _saveTail.then<void>((_) {}, onError: (_) {}).then(
+          (_) => _saveInternal(
+            name: name,
+            photo: photo,
+            removePhoto: removePhoto,
+          ),
+        );
+    _saveTail = op.then<void>((_) {}, onError: (_) {});
+    return op;
+  }
+
+  Future<UserProfile> _saveInternal({
     required String name,
     Uint8List? photo,
     bool removePhoto = false,

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 
@@ -11,6 +12,7 @@ import 'lyric_models.dart';
 import 'lyrics_matching.dart';
 import 'lyrics_payloads.dart';
 import 'player_controller.dart';
+import 'provider_guard.dart';
 import 'ttml_parser.dart';
 
 /// Optional injectable built-in provider lookup hook for tests.
@@ -251,6 +253,8 @@ class LyricsService {
   Directory? _cacheDirCache;
   Future<void> _diskTail = Future<void>.value();
   final Set<String> _diskChecked = {};
+  int _epoch = 0;
+  final Map<String, int> _keyEpochs = {};
 
   List<String> _preferredProviders = List<String>.of(defaultProviderIds);
   bool _preferBestTiming = true;
@@ -269,8 +273,12 @@ class LyricsService {
     _preferredProviders = next;
     _providerCooldownUntil.clear();
     if (changed) {
+      _epoch++;
       _cache.clear();
       _misses.clear();
+      _diskChecked.clear();
+      _pronunciationCache.clear();
+      _translationCache.clear();
     }
   }
 
@@ -279,14 +287,22 @@ class LyricsService {
   set preferBestTiming(bool value) {
     if (_preferBestTiming == value) return;
     _preferBestTiming = value;
+    _epoch++;
     _cache.clear();
     _misses.clear();
+    _diskChecked.clear();
+    _pronunciationCache.clear();
+    _translationCache.clear();
   }
 
   /// Clears in-memory caches and provider cooldowns (e.g. from Settings).
   void clearMemoryCache() {
+    _epoch++;
     _cache.clear();
     _misses.clear();
+    _diskChecked.clear();
+    _pronunciationCache.clear();
+    _translationCache.clear();
     _providerCooldownUntil.clear();
   }
 
@@ -353,9 +369,36 @@ class LyricsService {
       return inst;
     }
 
+    final startEpoch = _epoch;
+    final startKeyEpoch = _keyEpochs[key] ?? 0;
+    final existing = _inflight[key];
+    if (existing != null) return existing;
+    late final Future<SyncedLyrics> future;
+    future = _loadOrResolve(track, key, startEpoch, startKeyEpoch)
+        .whenComplete(() {
+      if (identical(_inflight[key], future)) {
+        _inflight.remove(key);
+      }
+    });
+    _inflight[key] = future;
+    return future;
+  }
+
+  Future<SyncedLyrics> _loadOrResolve(
+    Track track,
+    String key,
+    int startEpoch,
+    int startKeyEpoch,
+  ) async {
+    bool isStale() =>
+        startEpoch != _epoch || startKeyEpoch != (_keyEpochs[key] ?? 0);
+
     // Offline/restart cache: reuse persisted LRC before any network call.
-    if (!track.id.startsWith('local:')) {
+    // Online-only Apple Music lyrics stay in memory and are never persisted.
+    if (!track.id.startsWith('local:') &&
+        !isOnlineOnlySource(track.source)) {
       final disk = await _readDisk(key);
+      if (isStale()) return _cache[key] ?? const SyncedLyrics();
       if (disk != null && disk.trim().isNotEmpty) {
         final built = _build(disk, 'Cached lyrics', track);
         if (built != null && (built.hasLyrics || built.isInstrumental)) {
@@ -367,16 +410,14 @@ class LyricsService {
       }
     }
 
-    final future = _resolve(track).whenComplete(() {
-      _inflight.remove(key);
-    });
-    _inflight[key] = future;
-    final result = await future;
+    final result = await _resolve(track);
+    if (isStale()) return _cache[key] ?? result;
     if (result.hasLyrics || result.isInstrumental) {
       _cache[key] = result;
       _misses.remove(key);
       _trimCaches();
-      if (!track.id.startsWith('local:')) {
+      if (!track.id.startsWith('local:') &&
+          !isOnlineOnlySource(track.source)) {
         final serialized = result.toLrc();
         if (serialized.trim().isNotEmpty) {
           unawaited(_writeDisk(key, serialized));
@@ -503,12 +544,14 @@ class LyricsService {
   /// cached pronunciations/translations derived from the previous provider.
   void selectLyrics(Track track, SyncedLyrics chosen) {
     final key = cacheKey(track.id, source: track.source);
+    _keyEpochs[key] = (_keyEpochs[key] ?? 0) + 1;
     _cache[key] = chosen;
     _misses.remove(key);
     _pronunciationCache.remove(key);
     _translationCache.remove(key);
     _trimCaches();
-    if (!track.id.startsWith('local:')) {
+    if (!track.id.startsWith('local:') &&
+        !isOnlineOnlySource(track.source)) {
       final serialized = chosen.toLrc();
       if (serialized.trim().isNotEmpty) {
         unawaited(_writeDisk(key, serialized));
@@ -1793,10 +1836,13 @@ class LyricsService {
         durationSec: durSec,
       );
       final url = '${chosen?['url'] ?? ''}'.trim();
-      if (url.isEmpty) return null;
+      final uri = Uri.tryParse(url);
+      if (uri == null || uri.scheme != 'https') return null;
+      final host = uri.host.toLowerCase();
+      if (host != 'genius.com' && !host.endsWith('.genius.com')) return null;
       final page = await _getResponse(
         client,
-        Uri.parse(url),
+        uri,
         headers: const {
           'Accept': 'text/html,application/xhtml+xml',
           'Accept-Language': 'en-US,en;q=0.9',
@@ -1954,7 +2000,7 @@ class LyricsService {
           throw const _ProviderUnavailable('HTTP 429', rateLimited: true);
         }
         if (res.status != 200 || res.body == null) continue;
-        final exact = jsonDecode(res.body!);
+        final exact = _tryJsonDecode(res.body);
         if (exact is Map) {
           final candTitle = '${exact['trackName'] ?? exact['name'] ?? ''}';
           final candArtist = '${exact['artistName'] ?? ''}';
@@ -2770,12 +2816,16 @@ class LyricsService {
     final pending = _alignedInflight[key];
     if (pending != null) return pending;
 
+    final startEpoch = _epoch;
+    final startKeyEpoch = _keyEpochs[identity] ?? 0;
     final future = _resolveAligned(lyrics, romanize: romanize).whenComplete(() {
       _alignedInflight.remove(key);
     });
     _alignedInflight[key] = future;
     final result = await future;
-    if (result != null) {
+    if (result != null &&
+        startEpoch == _epoch &&
+        startKeyEpoch == (_keyEpochs[identity] ?? 0)) {
       cache[identity] = result;
       _trimCaches();
     }
@@ -2895,9 +2945,30 @@ class LyricsService {
     req.headers.set(HttpHeaders.userAgentHeader, _ua);
     headers.forEach((key, value) => req.headers.set(key, value));
     final res = await req.close().timeout(timeout);
-    final body =
-        (await res.transform(utf8.decoder).join().timeout(timeout)).trim();
+    const maxBytes = 4 * 1024 * 1024;
+    final builder = BytesBuilder(copy: false);
+    var overflow = false;
+    await for (final chunk in res.timeout(timeout)) {
+      if (builder.length + chunk.length > maxBytes) {
+        overflow = true;
+        break;
+      }
+      builder.add(chunk);
+    }
+    if (overflow) {
+      return (status: res.statusCode, body: null);
+    }
+    final body = utf8.decode(builder.takeBytes(), allowMalformed: true).trim();
     return (status: res.statusCode, body: body.isEmpty ? null : body);
+  }
+
+  dynamic _tryJsonDecode(String? raw) {
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      return jsonDecode(raw);
+    } on FormatException {
+      return null;
+    }
   }
 
   Future<String?> _getText(

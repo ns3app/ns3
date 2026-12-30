@@ -109,6 +109,7 @@ class _ExpressiveRefreshIndicatorState extends State<ExpressiveRefreshIndicator>
     final started = DateTime.now();
     try {
       await widget.onRefresh();
+    } catch (_) {
     } finally {
       final elapsed = DateTime.now().difference(started);
       if (elapsed < _minRefreshDisplay) {

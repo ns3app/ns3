@@ -1,7 +1,26 @@
 package com.music.ns3
 
+import android.app.Dialog
 import android.app.NotificationManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.view.Gravity
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -9,23 +28,43 @@ import android.media.AudioManager
 import android.media.audiofx.AudioEffect
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.util.UUID
 
 class MainActivity : AudioServiceActivity() {
     private var pendingPermissionResult: MethodChannel.Result? = null
     private var pendingAudioPermissionResult: MethodChannel.Result? = null
     private var pendingImageResult: MethodChannel.Result? = null
     private var channel: MethodChannel? = null
+    private var drmMethodChannel: MethodChannel? = null
+    private var drmPlayer: AppleDrmPlayer? = null
+    private var drmEventSink: EventChannel.EventSink? = null
+    private var pendingAppleMusicAuthResult: MethodChannel.Result? = null
+    private var appleMusicAuthDialog: Dialog? = null
+    private var appleMusicAuthStage: FrameLayout? = null
+    private var appleMusicAuthMainWebView: WebView? = null
+    private var appleMusicAuthPopupWebView: WebView? = null
+    private val appleMusicAuthWebViews = linkedSetOf<WebView>()
+    @Volatile
+    private var appleMusicAuthNonce: String = ""
+    @Volatile
+    private var appleMusicAuthHtml: String = ""
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        AppleDrmLog.sink = { level, message -> log(level, message) }
         val methodChannel =
             MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.music.ns3/paths")
         channel = methodChannel
@@ -33,6 +72,32 @@ class MainActivity : AudioServiceActivity() {
             when (call.method) {
                 "filesDir" -> result.success(filesDir.absolutePath)
                 "cacheDir" -> result.success(cacheDir.absolutePath)
+                "authorizeAppleMusic" ->
+                    authorizeAppleMusic(
+                        call.argument<String>("developerToken").orEmpty(),
+                        result,
+                    )
+                "writeOwnerSecrets" -> {
+                    val json = call.argument<String>("json").orEmpty()
+                    if (json.isBlank()) {
+                        result.error(
+                            "owner_export",
+                            "No owner session to export",
+                            null,
+                        )
+                    } else {
+                        val path = writeOwnerSecrets(json)
+                        if (path == null) {
+                            result.error(
+                                "owner_export",
+                                "Could not write owner session file",
+                                null,
+                            )
+                        } else {
+                            result.success(path)
+                        }
+                    }
+                }
                 "shareImage" -> {
                     val path = call.argument<String>("path") ?: ""
                     val text = call.argument<String>("text") ?: ""
@@ -62,7 +127,8 @@ class MainActivity : AudioServiceActivity() {
                 }
                 "getMediaVolume" -> result.success(getMediaVolume())
                 "setMediaVolume" -> {
-                    val value = (call.argument<Double>("volume") ?: 0.5).coerceIn(0.0, 1.0)
+                    val raw = call.argument<Double>("volume") ?: 0.5
+                    val value = if (raw.isFinite()) raw.coerceIn(0.0, 1.0) else 0.5
                     setMediaVolume(value)
                     result.success(getMediaVolume())
                 }
@@ -80,9 +146,92 @@ class MainActivity : AudioServiceActivity() {
                     result.success(null)
                 }
                 "pickProfileImage" -> pickProfileImage(result)
+                "openExternalUrl" -> {
+                    val raw = call.argument<String>("url").orEmpty().trim()
+                    val opened = try {
+                        val uri = Uri.parse(raw)
+                        val scheme = uri.scheme?.lowercase()
+                        if (scheme != "https" && scheme != "http") {
+                            false
+                        } else {
+                            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            startActivity(intent)
+                            true
+                        }
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    result.success(opened)
+                }
                 else -> result.notImplemented()
             }
         }
+        val drmChannel =
+            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.music.ns3/drmPlayer")
+        drmMethodChannel = drmChannel
+        drmChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "load" -> {
+                    @Suppress("UNCHECKED_CAST")
+                    val args = call.arguments as? Map<String, Any?> ?: emptyMap()
+                    ensureDrmPlayer().load(args, result)
+                }
+                "play" -> {
+                    drmPlayer?.play()
+                    result.success(null)
+                }
+                "pause" -> {
+                    drmPlayer?.pause()
+                    result.success(null)
+                }
+                "seek" -> {
+                    val positionMs =
+                        (call.argument<Number>("positionMs") ?: call.argument<Number>("position_ms"))
+                            ?.toLong()
+                            ?: 0L
+                    drmPlayer?.seek(positionMs)
+                    result.success(null)
+                }
+                "stop" -> {
+                    drmPlayer?.stop()
+                    result.success(null)
+                }
+                "setSpeed" -> {
+                    val speed = call.argument<Number>("speed")?.toFloat() ?: 1f
+                    drmPlayer?.setSpeed(speed)
+                    result.success(null)
+                }
+                "setVolume" -> {
+                    val volume = call.argument<Number>("volume")?.toFloat() ?: 1f
+                    drmPlayer?.setVolume(volume)
+                    result.success(null)
+                }
+                "release" -> {
+                    drmPlayer?.release()
+                    drmPlayer = null
+                    result.success(null)
+                }
+                "getState" -> {
+                    val player = drmPlayer
+                    result.success(player?.getState() ?: idleDrmState())
+                }
+                else -> result.notImplemented()
+            }
+        }
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, "com.music.ns3/drmPlayerEvents")
+            .setStreamHandler(
+                object : EventChannel.StreamHandler {
+                    override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                        drmEventSink = events
+                    }
+
+                    override fun onCancel(arguments: Any?) {
+                        drmEventSink = null
+                    }
+                },
+            )
         log(
             "info",
             "MainActivity ready on ${Build.MANUFACTURER} ${Build.MODEL} " +
@@ -90,11 +239,695 @@ class MainActivity : AudioServiceActivity() {
         )
     }
 
-    /** Forward native events to the Dart-side AppLog. */
-    private fun log(level: String, message: String) {
+    override fun onDestroy() {
+        pendingPermissionResult?.let {
+            try {
+                it.success(mapOf("granted" to false, "enabled" to false))
+            } catch (_: Exception) {}
+        }
+        pendingPermissionResult = null
+        pendingAudioPermissionResult?.let {
+            try {
+                it.success(false)
+            } catch (_: Exception) {}
+        }
+        pendingAudioPermissionResult = null
+        pendingImageResult?.let {
+            try {
+                it.success(null)
+            } catch (_: Exception) {}
+        }
+        pendingImageResult = null
+        cancelAppleMusicAuthorization()
+        channel?.setMethodCallHandler(null)
+        channel = null
+        drmMethodChannel?.setMethodCallHandler(null)
+        drmMethodChannel = null
+        drmPlayer?.release()
+        drmPlayer = null
+        drmEventSink = null
+        AppleDrmLog.sink = null
+        super.onDestroy()
+    }
+
+    private fun writeOwnerSecrets(json: String): String? {
+        val fileName = "ns3-owner-secrets.json"
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                try {
+                    contentResolver.query(
+                        collection,
+                        arrayOf(MediaStore.MediaColumns._ID),
+                        "${MediaStore.Downloads.DISPLAY_NAME} = ?",
+                        arrayOf(fileName),
+                        null,
+                    )?.use { cursor ->
+                        while (cursor.moveToNext()) {
+                            val id = cursor.getLong(0)
+                            val existing = ContentUris.withAppendedId(collection, id)
+                            runCatching { contentResolver.delete(existing, null, null) }
+                        }
+                    }
+                } catch (_: Exception) {}
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, "application/json")
+                    put(
+                        MediaStore.Downloads.RELATIVE_PATH,
+                        Environment.DIRECTORY_DOWNLOADS,
+                    )
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = contentResolver.insert(collection, values) ?: return null
+                try {
+                    val stream = contentResolver.openOutputStream(uri)
+                        ?: error("output stream unavailable")
+                    stream.use { output ->
+                        output.write(json.toByteArray(Charsets.UTF_8))
+                    }
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    contentResolver.update(uri, values, null, null)
+                    "/sdcard/Download/$fileName"
+                } catch (_: Exception) {
+                    runCatching { contentResolver.delete(uri, null, null) }
+                    null
+                }
+            } else {
+                val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                    ?: return null
+                dir.mkdirs()
+                val file = File(dir, fileName)
+                file.writeText(json, Charsets.UTF_8)
+                file.absolutePath
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun authorizeAppleMusic(
+        developerToken: String,
+        result: MethodChannel.Result,
+    ) {
+        if (developerToken.isBlank()) {
+            result.error("apple_music_auth", "Developer token is empty", null)
+            return
+        }
+        if (isDestroyed || isFinishing) {
+            result.error("unavailable", "App is not available right now", null)
+            return
+        }
+        if (pendingAppleMusicAuthResult != null) {
+            result.error("busy", "Apple Music authorization is already open", null)
+            return
+        }
+
+        pendingAppleMusicAuthResult = result
+        val dialog = Dialog(this)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.WHITE)
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(authDp(16), authDp(8), authDp(8), authDp(8))
+        }
+        val title = TextView(this).apply {
+            text = "Connect Apple Music"
+            textSize = 18f
+            setTextColor(Color.rgb(30, 30, 30))
+            setTypeface(typeface, Typeface.BOLD)
+        }
+        header.addView(
+            title,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        val cancel = Button(this).apply {
+            text = "Cancel"
+            setOnClickListener {
+                finishAppleMusicAuthorization(null, "Apple Music connection cancelled")
+            }
+        }
+        header.addView(
+            cancel,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+
+        val stage = FrameLayout(this)
+        root.addView(
+            header,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        root.addView(
+            stage,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f,
+            ),
+        )
+        appleMusicAuthStage = stage
+        appleMusicAuthDialog = dialog
+        dialog.setContentView(root)
+        dialog.setCancelable(true)
+        dialog.setCanceledOnTouchOutside(false)
+        dialog.setOnCancelListener {
+            finishAppleMusicAuthorization(null, "Apple Music connection cancelled")
+        }
+        dialog.setOnDismissListener {
+            if (pendingAppleMusicAuthResult != null) {
+                finishAppleMusicAuthorization(null, "Apple Music connection cancelled")
+            }
+        }
+
+        val nonce = UUID.randomUUID().toString()
+        appleMusicAuthNonce = nonce
+        appleMusicAuthHtml = appleMusicAuthPage(developerToken.trim(), nonce)
+
+        val webView = try {
+            WebView(this)
+        } catch (_: Exception) {
+            finishAppleMusicAuthorization(
+                null,
+                "Android System WebView is unavailable",
+            )
+            return
+        }
+        appleMusicAuthMainWebView = webView
+        configureAppleMusicAuthMainWebView(webView)
+        stage.addView(
+            webView,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
         try {
-            channel?.invokeMethod("nativeLog", mapOf("level" to level, "message" to message))
-        } catch (_: Exception) {}
+            dialog.show()
+        } catch (_: Exception) {
+            finishAppleMusicAuthorization(
+                null,
+                "Could not open Apple Music sign-in",
+            )
+            return
+        }
+        dialog.window?.setLayout(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        )
+        dialog.window?.setSoftInputMode(
+            android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE,
+        )
+        webView.loadUrl(APPLE_AUTH_PAGE_URL)
+    }
+
+    private fun configureAppleMusicBaseSettings(webView: WebView) {
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            javaScriptCanOpenWindowsAutomatically = true
+            allowFileAccess = false
+            allowContentAccess = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            }
+        }
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+    }
+
+    private fun configureAppleMusicAuthMainWebView(webView: WebView) {
+        configureAppleMusicBaseSettings(webView)
+        webView.settings.setSupportMultipleWindows(true)
+        webView.addJavascriptInterface(AppleMusicAuthBridge(appleMusicAuthNonce), APPLE_AUTH_BRIDGE)
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest,
+            ): WebResourceResponse? {
+                if (isAppleAuthHost(request.url)) {
+                    return appleAuthAssetResponse(request.url, includePage = true)
+                }
+                return null
+            }
+
+            override fun shouldOverrideUrlLoading(
+                view: WebView,
+                request: WebResourceRequest,
+            ): Boolean = !isAppleAuthPageUrl(request.url)
+
+            @Deprecated("Deprecated in Java")
+            override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean =
+                !isAppleAuthPageUrl(Uri.parse(url))
+
+            override fun onRenderProcessGone(
+                view: WebView,
+                detail: RenderProcessGoneDetail,
+            ): Boolean {
+                finishAppleMusicAuthorization(
+                    null,
+                    "Apple Music sign-in stopped unexpectedly",
+                )
+                return true
+            }
+        }
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onCreateWindow(
+                view: WebView,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: android.os.Message,
+            ): Boolean = openAppleMusicAuthPopup(resultMsg)
+
+            override fun onCloseWindow(window: WebView) {
+                if (window !== appleMusicAuthMainWebView) {
+                    closeAppleMusicAuthPopup(window)
+                }
+            }
+
+            override fun onPermissionRequest(request: android.webkit.PermissionRequest) {
+                if (request.resources.contains(
+                        android.webkit.PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID,
+                    )
+                ) {
+                    request.grant(
+                        arrayOf(android.webkit.PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID),
+                    )
+                } else {
+                    request.deny()
+                }
+            }
+        }
+        appleMusicAuthWebViews.add(webView)
+    }
+
+    private fun openAppleMusicAuthPopup(resultMsg: android.os.Message): Boolean {
+        if (isDestroyed || isFinishing) return false
+        val stage = appleMusicAuthStage ?: return false
+        val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
+        appleMusicAuthPopupWebView?.let { closeAppleMusicAuthPopup(it) }
+
+        val popup = try {
+            WebView(this)
+        } catch (_: Exception) {
+            return false
+        }
+        configureAppleMusicBaseSettings(popup)
+        popup.settings.setSupportMultipleWindows(false)
+        popup.settings.loadWithOverviewMode = true
+        popup.settings.useWideViewPort = true
+        popup.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest,
+            ): WebResourceResponse? {
+                if (isAppleAuthHost(request.url)) {
+                    return appleAuthAssetResponse(request.url, includePage = false)
+                }
+                return null
+            }
+
+            override fun shouldOverrideUrlLoading(
+                view: WebView,
+                request: WebResourceRequest,
+            ): Boolean = false
+
+            @Deprecated("Deprecated in Java")
+            override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean = false
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                if (isAppleAuthHost(Uri.parse(url ?: ""))) {
+                    closeAppleMusicAuthPopup(view)
+                }
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView,
+                detail: RenderProcessGoneDetail,
+            ): Boolean {
+                closeAppleMusicAuthPopup(view)
+                Handler(Looper.getMainLooper()).post {
+                    finishAppleMusicAuthorization(
+                        null,
+                        "Apple Music sign-in stopped unexpectedly",
+                    )
+                }
+                return true
+            }
+        }
+        popup.webChromeClient = object : WebChromeClient() {
+            override fun onCloseWindow(window: WebView) {
+                closeAppleMusicAuthPopup(window)
+            }
+        }
+        appleMusicAuthPopupWebView = popup
+        appleMusicAuthWebViews.add(popup)
+        stage.addView(
+            popup,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        transport.webView = popup
+        resultMsg.sendToTarget()
+        return true
+    }
+
+    private fun closeAppleMusicAuthPopup(window: WebView) {
+        if (window === appleMusicAuthMainWebView) return
+        if (appleMusicAuthPopupWebView === window) {
+            appleMusicAuthPopupWebView = null
+        }
+        appleMusicAuthWebViews.remove(window)
+        (window.parent as? ViewGroup)?.removeView(window)
+        runCatching { window.stopLoading() }
+        Handler(Looper.getMainLooper()).post {
+            runCatching { window.destroy() }
+        }
+    }
+
+    private fun isAppleAuthHost(uri: Uri): Boolean =
+        uri.scheme.equals("https", ignoreCase = true) &&
+            uri.host.equals(APPLE_AUTH_HOST, ignoreCase = true)
+
+    private fun isAppleAuthPageUrl(uri: Uri): Boolean {
+        if (uri.scheme.equals("about", ignoreCase = true)) return true
+        val path = uri.path.orEmpty()
+        return isAppleAuthHost(uri) &&
+            (path == "/assets/musickit/index.html" || path == "/")
+    }
+
+    private fun appleAuthAssetResponse(uri: Uri, includePage: Boolean): WebResourceResponse {
+        val path = uri.path.orEmpty()
+        val html = when {
+            includePage &&
+                (path == "/assets/musickit/index.html" || path == "/" || path.isEmpty()) ->
+                appleMusicAuthHtml
+            !includePage -> "<!doctype html><html><head><meta charset=\"utf-8\">" +
+                "<title>ns3</title></head><body></body></html>"
+            else -> ""
+        }
+        if (html.isEmpty()) {
+            return WebResourceResponse(
+                "text/plain",
+                "utf-8",
+                404,
+                "Not Found",
+                mapOf("Cache-Control" to "no-store"),
+                ByteArrayInputStream(ByteArray(0)),
+            )
+        }
+        val bytes = html.toByteArray(Charsets.UTF_8)
+        return WebResourceResponse(
+            "text/html",
+            "utf-8",
+            200,
+            "OK",
+            mapOf(
+                "Cache-Control" to "no-store",
+                "Content-Length" to bytes.size.toString(),
+            ),
+            ByteArrayInputStream(bytes),
+        )
+    }
+
+    private fun appleMusicAuthPage(developerToken: String, nonce: String): String {
+        val tokenLiteral = org.json.JSONObject.quote(developerToken)
+        val nonceLiteral = org.json.JSONObject.quote(nonce)
+        return """
+            <!doctype html>
+            <html>
+            <head>
+              <meta name="viewport" content="width=device-width, initial-scale=1">
+              <meta charset="utf-8">
+              <title>Connect Apple Music</title>
+              <style>
+                body { font-family: sans-serif; margin: 24px; color: #202124; }
+                h2 { margin: 8px 0 12px; font-size: 22px; }
+                p { line-height: 1.5; color: #555; }
+                button { margin-top: 20px; padding: 14px 18px; border: 0;
+                         border-radius: 12px; background: #fa2d48; color: white;
+                         font-size: 16px; font-weight: 600; width: 100%; }
+                button:disabled { opacity: .5; }
+                #status { min-height: 24px; margin-top: 16px; }
+              </style>
+            </head>
+            <body>
+              <h2>Sign in to Apple Music</h2>
+              <p>Continue to Apple Music and allow ns3 to access your Apple Music account.</p>
+              <button id="connect" type="button" disabled onclick="connectAppleMusic()">
+                Continue with Apple Music
+              </button>
+              <p id="status">Loading Apple Music sign-in…</p>
+              <script>
+                try {
+                  window.localStorage.clear();
+                  window.sessionStorage.clear();
+                  document.cookie.split(";").forEach(function (entry) {
+                    const name = entry.split("=")[0].trim();
+                    if (name) {
+                      document.cookie = name + "=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/";
+                    }
+                  });
+                } catch (_) {}
+                let musicKit = null;
+                let initializing = false;
+                let connected = false;
+                let scriptLoading = false;
+                let scriptAttempts = 0;
+                const authNonce = $nonceLiteral;
+                function showStatus(text) {
+                  const status = document.getElementById("status");
+                  if (status) status.textContent = text;
+                }
+                function setButton(label, disabled) {
+                  const button = document.getElementById("connect");
+                  if (!button) return;
+                  button.textContent = label;
+                  button.disabled = disabled;
+                }
+                function showLoadFailure() {
+                  showStatus("Apple Music sign-in could not load. Check your connection and try again.");
+                  setButton("Retry", false);
+                }
+                function loadMusicKitScript() {
+                  if (window.MusicKit) {
+                    initializeMusicKit();
+                    return;
+                  }
+                  if (scriptLoading) return;
+                  scriptLoading = true;
+                  setButton("Loading…", true);
+                  showStatus("Loading Apple Music sign-in…");
+                  const previous = document.getElementById("musickit-script");
+                  if (previous) previous.remove();
+                  const script = document.createElement("script");
+                  script.id = "musickit-script";
+                  script.async = true;
+                  scriptAttempts += 1;
+                  script.src = "https://js-cdn.music.apple.com/musickit/v3/musickit.js" +
+                    (scriptAttempts > 1 ? "?retry=" + scriptAttempts : "");
+                  script.onload = function () {
+                    scriptLoading = false;
+                    if (window.MusicKit) {
+                      initializeMusicKit();
+                    } else {
+                      showLoadFailure();
+                    }
+                  };
+                  script.onerror = function () {
+                    scriptLoading = false;
+                    showLoadFailure();
+                  };
+                  document.head.appendChild(script);
+                }
+                async function initializeMusicKit() {
+                  if (musicKit || initializing || connected) return !!musicKit;
+                  if (!window.MusicKit) {
+                    showLoadFailure();
+                    return false;
+                  }
+                  initializing = true;
+                  try {
+                    const configured = await window.MusicKit.configure({
+                      developerToken: $tokenLiteral,
+                      app: { name: "ns3", build: "1.0.0" }
+                    });
+                    musicKit = window.MusicKit.getInstance() || configured || null;
+                    if (!musicKit) throw new Error("MusicKit unavailable");
+                    initializing = false;
+                    setButton("Continue with Apple Music", false);
+                    showStatus("Tap Continue to sign in and approve ns3.");
+                    return true;
+                  } catch (_) {
+                    initializing = false;
+                    setButton("Retry", false);
+                    showStatus("Apple Music sign-in could not initialize. Tap to try again.");
+                    return false;
+                  }
+                }
+                async function connectAppleMusic() {
+                  if (!musicKit) {
+                    if (!window.MusicKit) {
+                      loadMusicKitScript();
+                      return;
+                    }
+                    const ready = await initializeMusicKit();
+                    if (!ready || !musicKit) return;
+                  }
+                  if (!musicKit || connected) return;
+                  setButton("Connecting…", true);
+                  showStatus("Waiting for Apple Music authorization…");
+                  try {
+                    const result = await musicKit.authorize();
+                    const userToken =
+                      typeof result === "string" && result.length > 0
+                        ? result
+                        : (musicKit.musicUserToken || "");
+                    if (!userToken) throw new Error("Token unavailable");
+                    if (!window.Ns3AppleMusicAuth) throw new Error("Bridge unavailable");
+                    try {
+                      window.localStorage.clear();
+                      window.sessionStorage.clear();
+                    } catch (_) {}
+                    showStatus("Connected. Returning to ns3…");
+                    window.Ns3AppleMusicAuth.complete(userToken, authNonce);
+                    connected = true;
+                  } catch (_) {
+                    setButton("Try again", false);
+                    showStatus("Authorization did not complete. You can try again.");
+                  }
+                }
+                document.addEventListener("musickitloaded", initializeMusicKit);
+                setButton("Loading…", true);
+                showStatus("Loading Apple Music sign-in…");
+                loadMusicKitScript();
+              </script>
+            </body>
+            </html>
+        """.trimIndent()
+    }
+
+    private inner class AppleMusicAuthBridge(private val nonce: String) {
+        @JavascriptInterface
+        fun complete(userToken: String?, nonce: String?) {
+            if (nonce != appleMusicAuthNonce || nonce != this.nonce) return
+            if (!userToken.isNullOrBlank()) {
+                finishAppleMusicAuthorization(userToken, null)
+            }
+        }
+    }
+
+    private fun cancelAppleMusicAuthorization() {
+        finishAppleMusicAuthorization(null, "Apple Music connection cancelled")
+    }
+
+    private fun finishAppleMusicAuthorization(userToken: String?, error: String?) {
+        runOnUiThread {
+            val result = pendingAppleMusicAuthResult ?: return@runOnUiThread
+            pendingAppleMusicAuthResult = null
+            val dialog = appleMusicAuthDialog
+            appleMusicAuthDialog = null
+            dialog?.setOnDismissListener(null)
+            if (!userToken.isNullOrBlank()) {
+                result.success(userToken)
+            } else {
+                result.error(
+                    "apple_music_auth",
+                    error ?: "Apple Music authorization did not complete",
+                    null,
+                )
+            }
+            if (!userToken.isNullOrBlank()) {
+                runCatching { CookieManager.getInstance().flush() }
+            }
+            runCatching { dialog?.dismiss() }
+            destroyAppleMusicAuthWebViews()
+        }
+    }
+
+    private fun destroyAppleMusicAuthWebViews() {
+        appleMusicAuthNonce = ""
+        appleMusicAuthHtml = ""
+        appleMusicAuthMainWebView = null
+        appleMusicAuthPopupWebView = null
+        val views = appleMusicAuthWebViews.toList()
+        appleMusicAuthWebViews.clear()
+        for (webView in views) {
+            try {
+                webView.stopLoading()
+                webView.removeJavascriptInterface(APPLE_AUTH_BRIDGE)
+                (webView.parent as? ViewGroup)?.removeView(webView)
+                // Destroy on a later main-loop turn: Chromium may still be
+                // unwinding the page/bridge callback that triggered teardown.
+                Handler(Looper.getMainLooper()).post {
+                    runCatching { webView.destroy() }
+                }
+            } catch (_: Exception) {}
+        }
+        appleMusicAuthStage?.removeAllViews()
+        appleMusicAuthStage = null
+    }
+
+    companion object {
+        private const val APPLE_AUTH_HOST = "appassets.androidplatform.net"
+        private const val APPLE_AUTH_PAGE_URL =
+            "https://$APPLE_AUTH_HOST/assets/musickit/index.html"
+        private const val APPLE_AUTH_BRIDGE = "Ns3AppleMusicAuth"
+    }
+
+    private fun authDp(value: Int): Int =
+        (value * resources.displayMetrics.density).toInt()
+
+    private fun ensureDrmPlayer(): AppleDrmPlayer =
+        drmPlayer ?: AppleDrmPlayer(this) { event -> emitDrmEvent(event) }.also {
+            drmPlayer = it
+        }
+
+    private fun emitDrmEvent(event: Map<String, Any?>) {
+        runOnUiThread {
+            if (isDestroyed || isFinishing) return@runOnUiThread
+            try {
+                drmEventSink?.success(event)
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun idleDrmState(): Map<String, Any?> = mapOf(
+        "loaded" to false,
+        "preparing" to false,
+        "event" to "state",
+        "processingState" to "idle",
+        "playing" to false,
+        "playWhenReady" to false,
+        "positionMs" to 0L,
+        "bufferedMs" to 0L,
+        "durationMs" to 0L,
+        "speed" to 1.0,
+        "volume" to 1.0,
+    )
+
+    /** Forward native events to the Dart-side AppLog safely on the main thread. */
+    private fun log(level: String, message: String) {
+        runOnUiThread {
+            if (isDestroyed || isFinishing) return@runOnUiThread
+            try {
+                channel?.invokeMethod(
+                    "nativeLog",
+                    mapOf("level" to level, "message" to message),
+                )
+            } catch (_: Exception) {}
+        }
     }
 
     private fun requestNotificationPermission(result: MethodChannel.Result) {
@@ -102,7 +935,10 @@ class MainActivity : AudioServiceActivity() {
             result.success(notificationStatus())
             return
         }
-        pendingPermissionResult?.success(notificationStatus())
+        if (pendingPermissionResult != null) {
+            result.error("busy", "Notification permission request already active", null)
+            return
+        }
         pendingPermissionResult = result
         log("info", "requesting POST_NOTIFICATIONS permission")
         requestPermissions(
@@ -131,7 +967,10 @@ class MainActivity : AudioServiceActivity() {
 
     @Suppress("DEPRECATION")
     private fun pickProfileImage(result: MethodChannel.Result) {
-        pendingImageResult?.success(null)
+        if (pendingImageResult != null) {
+            result.error("busy", "Image picker is already open", null)
+            return
+        }
         pendingImageResult = result
         try {
             val intent = if (Build.VERSION.SDK_INT >= 33) {
@@ -173,7 +1012,7 @@ class MainActivity : AudioServiceActivity() {
         }
         Thread {
             val bytes = try {
-                val maxBytes = 20 * 1024 * 1024
+                val maxBytes = 8 * 1024 * 1024
                 contentResolver.openInputStream(uri)?.use { input ->
                     val out = java.io.ByteArrayOutputStream()
                     val buf = ByteArray(16 * 1024)
@@ -189,11 +1028,17 @@ class MainActivity : AudioServiceActivity() {
                     }
                     out.toByteArray()
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 log("warn", "pickProfileImage read failed: ${e.message}")
                 null
             }
-            runOnUiThread { callback.success(bytes) }
+            runOnUiThread {
+                if (!isDestroyed && !isFinishing) {
+                    try {
+                        callback.success(bytes)
+                    } catch (_: Exception) {}
+                }
+            }
         }.start()
     }
 
@@ -212,7 +1057,10 @@ class MainActivity : AudioServiceActivity() {
             result.success(true)
             return
         }
-        pendingAudioPermissionResult?.success(false)
+        if (pendingAudioPermissionResult != null) {
+            result.error("busy", "Audio permission request already active", null)
+            return
+        }
         pendingAudioPermissionResult = result
         requestPermissions(arrayOf(audioPermissionName()), 1002)
     }
@@ -235,7 +1083,6 @@ class MainActivity : AudioServiceActivity() {
                     MediaStore.Audio.Media.DISPLAY_NAME,
                     MediaStore.Audio.Media.SIZE,
                     MediaStore.Audio.Media.MIME_TYPE,
-                    MediaStore.Audio.Media.GENRE,
                     MediaStore.Audio.Media.TRACK,
                     MediaStore.Audio.Media.YEAR,
                     MediaStore.Audio.Media.COMPOSER,
@@ -243,6 +1090,7 @@ class MainActivity : AudioServiceActivity() {
                     MediaStore.Audio.Media.DATE_MODIFIED,
                 )
                 val optionalProjection = arrayOf(
+                    "genre",
                     "album_artist",
                     "disc_number",
                     "num_tracks",
@@ -287,7 +1135,7 @@ class MainActivity : AudioServiceActivity() {
                     val displayCol = cursor.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
                     val sizeCol = cursor.getColumnIndex(MediaStore.Audio.Media.SIZE)
                     val mimeCol = cursor.getColumnIndex(MediaStore.Audio.Media.MIME_TYPE)
-                    val genreCol = cursor.getColumnIndex(MediaStore.Audio.Media.GENRE)
+                    val genreCol = cursor.getColumnIndex("genre")
                     val trackCol = cursor.getColumnIndex(MediaStore.Audio.Media.TRACK)
                     val yearCol = cursor.getColumnIndex(MediaStore.Audio.Media.YEAR)
                     val composerCol = cursor.getColumnIndex(MediaStore.Audio.Media.COMPOSER)
@@ -358,11 +1206,22 @@ class MainActivity : AudioServiceActivity() {
                         if (numTracks > 0 && !item.containsKey("total_tracks")) {
                             item["total_tracks"] = numTracks
                         }
-                        val disc = longAt(discCol).toInt()
-                        if (disc > 0) {
-                            item["disc_number"] = disc % 1000
-                            val totalDiscs = disc / 1000
-                            if (totalDiscs > 0) item["total_discs"] = totalDiscs
+                        val discRaw = textAt(discCol)
+                        if (discRaw.isNotEmpty()) {
+                            if (discRaw.contains('/')) {
+                                val parts = discRaw.split('/', limit = 2)
+                                val d = parts[0].trim().toIntOrNull() ?: 0
+                                val totalD = parts.getOrNull(1)?.trim()?.toIntOrNull() ?: 0
+                                if (d > 0) item["disc_number"] = d
+                                if (totalD > 0) item["total_discs"] = totalD
+                            } else {
+                                val disc = discRaw.toIntOrNull() ?: 0
+                                if (disc > 0) {
+                                    item["disc_number"] = disc % 1000
+                                    val totalDiscs = disc / 1000
+                                    if (totalDiscs > 0) item["total_discs"] = totalDiscs
+                                }
+                            }
                         }
                         if (yearValue > 0) item["release_date"] = yearValue.toString()
                         item["date_added_ms"] = longAt(dateAddedCol) * 1000L
@@ -373,7 +1232,13 @@ class MainActivity : AudioServiceActivity() {
             } catch (e: Exception) {
                 log("error", "listDeviceAudio failed: ${e.message}")
             }
-            runOnUiThread { result.success(items) }
+            runOnUiThread {
+                if (!isDestroyed && !isFinishing) {
+                    try {
+                        result.success(items)
+                    } catch (_: Exception) {}
+                }
+            }
         }.start()
     }
 
@@ -486,7 +1351,7 @@ class MainActivity : AudioServiceActivity() {
         return try {
             val sharedDir = File(cacheDir, "shared").canonicalFile
             val file = File(path).canonicalFile
-            if (!file.exists() || !file.path.startsWith(sharedDir.path + File.separator)) {
+            if (!file.isFile || !file.path.startsWith(sharedDir.path + File.separator)) {
                 log("warn", "shareImage rejected path: $path")
                 return false
             }

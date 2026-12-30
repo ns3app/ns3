@@ -712,6 +712,7 @@ class SearchResult {
     }
     if (artists.isNotEmpty) return artists;
     if (itemType == 'track') return 'Unknown artist';
+    if (itemType.isEmpty) return 'Unknown';
     return itemType[0].toUpperCase() + itemType.substring(1);
   }
 
@@ -1215,13 +1216,18 @@ class StreamInfo {
     final url = '${json['url'] ?? ''}';
     final hlsUrl = '${json['hls_url'] ?? ''}';
     final hlsMasterUrl = '${json['hls_master_url'] ?? ''}';
+    final manifestUrl = '${json['manifest_url'] ?? ''}';
     final explicitOk =
         json.containsKey('success') ? json['success'] == true : true;
-    final hasPlayable =
-        url.isNotEmpty || hlsUrl.isNotEmpty || hlsMasterUrl.isNotEmpty;
+    final hasPlayable = url.isNotEmpty ||
+        hlsUrl.isNotEmpty ||
+        hlsMasterUrl.isNotEmpty ||
+        manifestUrl.isNotEmpty;
     final primaryUri = hlsUrl.isNotEmpty
         ? hlsUrl
-        : (hlsMasterUrl.isNotEmpty ? hlsMasterUrl : url);
+        : (hlsMasterUrl.isNotEmpty
+            ? hlsMasterUrl
+            : (manifestUrl.isNotEmpty ? manifestUrl : url));
     final rawProps = json['key_request_properties'];
     final Map<String, String> props = {};
     if (rawProps is Map) {
@@ -1265,7 +1271,7 @@ class StreamInfo {
       licenseServerUrl: '${json['license_server_url'] ?? ''}',
       pssh: '${json['pssh'] ?? ''}',
       keyRequestProperties: props,
-      manifestUrl: '${json['manifest_url'] ?? ''}',
+      manifestUrl: manifestUrl,
       streamType: '${json['stream_type'] ?? 'segmented'}',
       headers: headers,
     );
@@ -1275,13 +1281,18 @@ class StreamInfo {
       format == 'hls' || hlsUrl.isNotEmpty || hlsMasterUrl.isNotEmpty;
 
   /// True for DASH (.mpd) streams (would use DashAudioSource).
-  bool get isDash =>
-      streamType == 'DASH' ||
-      manifestUrl.toLowerCase().endsWith('.mpd') ||
-      url.toLowerCase().endsWith('.mpd');
+  bool get isDash {
+    if (streamType == 'DASH') return true;
+    final mPath = Uri.tryParse(manifestUrl)?.path.toLowerCase() ?? '';
+    final uPath = Uri.tryParse(url)?.path.toLowerCase() ?? '';
+    return mPath.endsWith('.mpd') || uPath.endsWith('.mpd');
+  }
 
   bool get hasPlayableUri =>
-      hlsUrl.isNotEmpty || hlsMasterUrl.isNotEmpty || url.isNotEmpty;
+      hlsUrl.isNotEmpty ||
+      hlsMasterUrl.isNotEmpty ||
+      manifestUrl.isNotEmpty ||
+      url.isNotEmpty;
 
   /// True when this stream needs Widevine DRM before it can be played.
   bool get needsDrm => drm && licenseServerUrl.isNotEmpty && pssh.isNotEmpty;
@@ -1304,7 +1315,7 @@ class StreamInfo {
     return url;
   }
 
-  String get host => Uri.tryParse(isHls ? hlsSourceUri : url)?.host ?? '';
+  String get host => Uri.tryParse(playerUri)?.host ?? '';
 
   /// The URI to feed the player: DASH manifest for DASH streams, HLS playlist
   /// for HLS, otherwise the direct URL.

@@ -11,6 +11,7 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
@@ -539,18 +540,28 @@ pub fn validate_extension_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+static PACKAGE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let counter = PACKAGE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp = path.with_extension(format!(
-        "{}.{}.tmp",
+        "{}.{}.{}.tmp",
         path.extension()
             .and_then(|value| value.to_str())
             .unwrap_or("json"),
-        std::process::id()
+        std::process::id(),
+        counter
     ));
-    fs::write(&temp, bytes)?;
-    fs::rename(&temp, path)?;
+    if let Err(err) = fs::write(&temp, bytes) {
+        let _ = fs::remove_file(&temp);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(err.into());
+    }
     Ok(())
 }

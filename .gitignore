@@ -16,6 +16,11 @@ app/android/app/src/main/jniLibs/
 
 # Local artifacts & scratch folders
 .antigem/
+.gemini/
 artifacts/
 lyrics_files/
 review_changes/
+
+# Local shared owner Apple Music session for builds
+owner_secrets.json
+app/owner_secrets.json

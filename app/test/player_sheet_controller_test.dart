@@ -178,4 +178,84 @@ void main() {
     expect(artDismiss.width, closeTo(slotDismiss.width, 0.5));
     expect(artDismiss.height, closeTo(slotDismiss.height, 0.5));
   });
+
+  testWidgets(
+      'PlayerSheetController stopAnimation invalidates stale settle completion',
+      (tester) async {
+    final controller = PlayerSheetController(vsync: const TestVSync());
+    addTearDown(controller.dispose);
+
+    controller.expand();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    final mid = controller.value;
+    expect(mid, greaterThan(0.05));
+    expect(mid, lessThan(0.95));
+
+    // Grabbing mid-flight must stop cleanly without snapping to 1.0.
+    controller.stopAnimation();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(controller.value, closeTo(mid, 0.001));
+  });
+
+  testWidgets('PlayerMorphHost auto-settles if pointers release while mid-flight',
+      (tester) async {
+    tester.view.physicalSize = const Size(400, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final controller = PlayerSheetController(vsync: const TestVSync());
+    final tracker = ArtworkRectTracker();
+    addTearDown(controller.dispose);
+    addTearDown(tracker.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: PlayerMorphHost(
+            controller: controller,
+            rectTracker: tracker,
+            miniDismissProgress: controller.miniDismissProgress,
+            onMiniDismissed: () {},
+            sharedArtwork: const SizedBox.expand(),
+            miniPlayer: SizedBox(
+              height: 68,
+              child: Row(
+                children: [
+                  SizedBox(key: tracker.miniArtworkKey, width: 50, height: 50),
+                ],
+              ),
+            ),
+            nowPlaying: Stack(
+              children: [
+                Positioned(
+                  left: 24,
+                  top: 60,
+                  width: 352,
+                  height: 352,
+                  child: SizedBox(key: tracker.fullArtworkKey),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Simulate a sheet stranded mid-flight with a leftover mini dismiss offset,
+    // then tap/release so the idle safety net settles it cleanly to 0.0.
+    controller.jumpTo(0.32);
+    controller.miniDismissProgress.value = 0.08;
+    final gesture = await tester.startGesture(const Offset(200, 400));
+    await gesture.up();
+    await tester.pumpAndSettle();
+    await tester.pump();
+    expect(controller.value, 0.0);
+    expect(controller.miniDismissProgress.value, 0.0);
+  });
 }

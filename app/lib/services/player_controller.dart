@@ -13,20 +13,24 @@ import 'package:audio_service/audio_service.dart'
         MediaItem,
         PlaybackState;
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 
 import '../backend.dart';
 import '../models.dart';
 import '../paths.dart';
+import 'apple_music_auth.dart';
 import 'app_log.dart';
 import 'artwork_cache.dart';
 import 'artwork_palette.dart';
 import 'audio_handler.dart';
 import 'downloads_manager.dart';
+import 'drm_player.dart';
 import 'library_store.dart';
 import 'listening_rewind.dart';
 import 'lyrics_service.dart';
 import 'metadata_service.dart';
+import 'provider_guard.dart';
 import 'song_cache.dart';
 
 /// Immutable throttled playback progress snapshot shared by seekbars,
@@ -70,8 +74,12 @@ class PlaybackProgress {
 /// parallel caching of current + upcoming songs, and zero-buffer repeats.
 class PlayerController extends ChangeNotifier {
   PlayerController._() {
-    _player.playerStateStream.listen(_onPlayerState);
+    _player.playerStateStream.listen((state) {
+      if (_usingNativeDrm || _nativePreparing) return;
+      _onPlayerState(state);
+    });
     _player.durationStream.listen((duration) {
+      if (_usingNativeDrm || _nativePreparing) return;
       final next = duration ?? Duration.zero;
       if (next > Duration.zero && next != _duration) {
         _duration = next;
@@ -81,6 +89,7 @@ class PlayerController extends ChangeNotifier {
       }
     });
     _player.positionStream.listen((pos) {
+      if (_usingNativeDrm || _nativePreparing) return;
       if (_seekHoldUntilMs > 0) {
         final now = DateTime.now().millisecondsSinceEpoch;
         if (now < _seekHoldUntilMs &&
@@ -94,12 +103,30 @@ class PlayerController extends ChangeNotifier {
       _maybeScheduleSessionSave();
     });
     _player.bufferedPositionStream.listen((buf) {
+      if (_usingNativeDrm || _nativePreparing) return;
       _lastBuffered = buf;
       _emitProgress();
     });
-    _player.playbackEventStream.listen((_) => _publishState());
-    _player.errorStream.listen(_onPlayerError);
-    _player.androidAudioSessionIdStream.listen(_onAudioSessionIdChanged);
+    _player.playbackEventStream.listen((_) {
+      if (_usingNativeDrm || _nativePreparing) return;
+      _publishState();
+    });
+    _player.errorStream.listen((error) {
+      if (_usingNativeDrm || _nativePreparing) return;
+      _onPlayerError(error);
+    });
+    _player.androidAudioSessionIdStream.listen((sessionId) {
+      if (_usingNativeDrm || _nativePreparing) return;
+      _onAudioSessionIdChanged(sessionId);
+    });
+    try {
+      _nativeDrmEventsSub = NativeDrmPlayer.instance.events.listen(
+        _onNativeDrmEvent,
+        onError: (Object _) {},
+      );
+    } catch (_) {
+      // Native DRM playback is Android-only; leave the just_audio path intact.
+    }
   }
 
   static final PlayerController instance = PlayerController._();
@@ -128,7 +155,10 @@ class PlayerController extends ChangeNotifier {
   final Map<String, LyricsResult> _lyricsCache = {};
 
   int _index = -1;
+  int _lastSkipDirection = 1;
+  int _queueEpoch = 0;
   int _radioStartIndex = -1; // -1 means no autoplay section appended yet
+  Future<void> _sessionSaveTail = Future<void>.value();
   String _queueContext = 'Now playing';
   bool _shuffle = false;
   LoopMode _loopMode = LoopMode.off;
@@ -173,6 +203,20 @@ class PlayerController extends ChangeNotifier {
   int _startAckDeadlineMs = 0;
   int _pauseAckDeadlineMs = 0;
 
+  // Native Media3/Widevine player state (Apple Music full-track DRM).
+  bool _usingNativeDrm = false;
+  bool _nativePreparing = false;
+  bool _nativePlaying = false;
+  bool _nativePlayWhenReady = false;
+  bool _nativeCompletedHandled = false;
+  double _volume = 1.0;
+  bool _appleAuthRequired = false;
+  bool _appleAuthPrompted = false;
+  bool _appleAuthBusy = false;
+  // Kept alive for the app lifetime so native events keep flowing.
+  // ignore: unused_field
+  StreamSubscription<Map<String, dynamic>>? _nativeDrmEventsSub;
+
   // System EQ session & mid-stream recovery state.
   int? _activeAudioSessionId;
   String? _midStreamRetryTrackId;
@@ -198,6 +242,7 @@ class PlayerController extends ChangeNotifier {
   Track? get current =>
       (_index >= 0 && _index < _queue.length) ? _queue[_index] : null;
   int get currentIndex => _index;
+  int get lastSkipDirection => _lastSkipDirection;
   int get radioStartIndex => _radioStartIndex;
   String get queueContext => _queueContext;
   List<Track> get queue => List.unmodifiable(_queue);
@@ -210,7 +255,18 @@ class PlayerController extends ChangeNotifier {
   bool get autoplayRecommendations => _autoplayRecommendations;
   bool get playingFromCache => _playingFromCache;
   bool get playingOffline => _playingOffline;
+  bool get usingNativeDrm => _usingNativeDrm;
+  bool get appleAuthRequired => _appleAuthRequired;
+  bool get appleAuthBusy => _appleAuthBusy;
+  double get volume => _volume;
   StreamInfo? get lastStreamInfo => _lastStreamInfo;
+
+  bool get _playerIsPlaying => _usingNativeDrm
+      ? (_nativePlaying || _nativePlayWhenReady)
+      : _player.playing;
+
+  Duration get _playbackPosition =>
+      _usingNativeDrm ? _lastPosition : _player.position;
 
   bool get sleepEndOfTrack => _sleepEndOfTrack;
   bool get hasSleepTimer => _sleepEndOfTrack || _sleepDeadline != null;
@@ -305,23 +361,248 @@ class PlayerController extends ChangeNotifier {
     final retryKey = _trackIdentity(active);
     if (_isExpiredUrlError(error) && _midStreamRetryTrackId != retryKey) {
       _midStreamRetryTrackId = retryKey;
-      final resumeAt = _player.position;
+      final resumeAt = _playbackPosition;
       final quality = LibraryStore.instance.audioQuality;
       _evictStreamCache(active, quality);
       AppLog.instance.warn(
         'player',
         'mid-stream 403/410 for ${active.id}; refreshing URL at ${resumeAt.inMilliseconds}ms',
       );
+      final retryToken = _loadToken;
+      final removeFuture = isAppleMusicSource(active.source)
+          ? Future<void>.value()
+          : SongCacheManager.instance.remove(active.id, source: active.source);
       unawaited(
-        SongCacheManager.instance.remove(active.id, source: active.source).then(
-              (_) => _loadCurrent(
+        removeFuture.then(
+          (_) {
+            if (retryToken != _loadToken ||
+                !_playIntent ||
+                current == null ||
+                _trackIdentity(current!) != retryKey) {
+              return;
+            }
+            unawaited(
+              _loadCurrent(
                 autoAdvance: true,
                 isRetry: true,
                 initialPosition: resumeAt,
               ),
-            ),
+            );
+          },
+        ),
       );
     }
+  }
+
+  void _onNativeDrmEvent(Map<String, dynamic> event) {
+    final type = '${event['event'] ?? ''}';
+    if (type == 'audioSession') {
+      if (!(_usingNativeDrm || _nativePreparing)) return;
+      final sessionId = (event['sessionId'] as num?)?.toInt();
+      if (sessionId != null) _onAudioSessionIdChanged(sessionId);
+      return;
+    }
+    if (!(_usingNativeDrm || _nativePreparing)) return;
+    switch (type) {
+      case 'state':
+        _applyNativeDrmState(event);
+        break;
+      case 'progress':
+        _applyNativeDrmProgress(event);
+        break;
+      case 'completed':
+        if (_nativeCompletedHandled) return;
+        _nativeCompletedHandled = true;
+        _startAckDeadlineMs = 0;
+        _processing = ProcessingState.completed;
+        _lastPosition = _duration;
+        _emitProgress(force: true);
+        notifyListeners();
+        _publishState();
+        if (_playIntent && !_loading) {
+          unawaited(_handleCompleted());
+        }
+        break;
+      case 'error':
+        _onNativeDrmError(
+          '${event['message'] ?? 'Apple Music playback failed'}',
+        );
+        break;
+    }
+  }
+
+  void _applyNativeDrmState(Map<String, dynamic> event) {
+    final previousPlayWhenReady = _nativePlayWhenReady;
+    final processing = '${event['processingState'] ?? 'idle'}';
+    _processing = switch (processing) {
+      'loading' => ProcessingState.buffering,
+      'ready' => ProcessingState.ready,
+      'completed' => ProcessingState.completed,
+      _ => ProcessingState.idle,
+    };
+    final playing = event['playing'] == true;
+    final playWhenReady = event['playWhenReady'] == true;
+    _nativePlaying = playing;
+    _nativePlayWhenReady = playWhenReady;
+
+    final posMs = (event['positionMs'] as num?)?.toInt() ?? 0;
+    final bufMs = (event['bufferedMs'] as num?)?.toInt() ?? 0;
+    final durMs = (event['durationMs'] as num?)?.toInt() ?? 0;
+    final position = Duration(milliseconds: posMs < 0 ? 0 : posMs);
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (_seekHoldUntilMs > 0) {
+      if (nowMs >= _seekHoldUntilMs ||
+          (position - _lastPosition).abs() <=
+              const Duration(milliseconds: 400)) {
+        _seekHoldUntilMs = 0;
+        _lastPosition = position;
+      }
+    } else {
+      _lastPosition = position;
+    }
+    _lastBuffered = Duration(milliseconds: bufMs < posMs ? posMs : bufMs);
+    if (durMs > 0 && _duration.inMilliseconds != durMs) {
+      _duration = Duration(milliseconds: durMs);
+    }
+    final speed = (event['speed'] as num?)?.toDouble();
+    if (speed != null && speed > 0 && (_speed - speed).abs() > 0.001) {
+      _speed = speed;
+    }
+    if (_processing == ProcessingState.completed || playing) {
+      _startAckDeadlineMs = 0;
+    }
+    if (previousPlayWhenReady &&
+        !playWhenReady &&
+        _playIntent &&
+        !_loading &&
+        !_advancing &&
+        _error == null &&
+        _processing != ProcessingState.completed &&
+        _processing != ProcessingState.idle) {
+      _playIntent = false;
+      AppLog.instance.info(
+        'player',
+        'paused externally (native focus loss / audio interruption) '
+            'state=$_processing',
+      );
+    }
+    _emitProgress(force: true);
+    notifyListeners();
+    _publishState();
+  }
+
+  void _applyNativeDrmProgress(Map<String, dynamic> event) {
+    final posMs = (event['positionMs'] as num?)?.toInt() ?? 0;
+    final bufMs = (event['bufferedMs'] as num?)?.toInt() ?? 0;
+    final durMs = (event['durationMs'] as num?)?.toInt() ?? 0;
+    final position = Duration(milliseconds: posMs < 0 ? 0 : posMs);
+    if (_seekHoldUntilMs > 0) {
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      if (nowMs < _seekHoldUntilMs &&
+          (position - _lastPosition).abs() >
+              const Duration(milliseconds: 400)) {
+        return;
+      }
+      _seekHoldUntilMs = 0;
+    }
+    _lastPosition = position;
+    _lastBuffered = Duration(milliseconds: bufMs < posMs ? posMs : bufMs);
+    if (durMs > 0 && _duration.inMilliseconds != durMs) {
+      _duration = Duration(milliseconds: durMs);
+    }
+    _emitProgress();
+    _maybeScheduleSessionSave();
+  }
+
+  void _onNativeDrmError(String message) {
+    final active = current;
+    if (active == null) return;
+    final retryKey = _trackIdentity(active);
+    if (isAppleMusicSource(active.source) && _isAppleAuthError(message)) {
+      final shared = AppleMusicAuthService.hasSharedOwnerSession;
+      _loading = false;
+      _appleAuthRequired = !shared;
+      _error = shared
+          ? 'Apple Music session is unavailable. Please try again later or update the app.'
+          : 'Apple Music sign-in is required. Tap Reconnect to sign in again.';
+      _playIntent = false;
+      _needsReload = true;
+      _nativePlaying = false;
+      _nativePlayWhenReady = false;
+      _processing = ProcessingState.idle;
+      AppLog.instance.warn(
+        'player',
+        shared
+            ? 'Apple Music shared session rejected for ${active.id}'
+            : 'Apple Music authorization expired for ${active.id}',
+      );
+      _emitProgress(force: true);
+      notifyListeners();
+      _publishState();
+      return;
+    }
+    if (_playIntent &&
+        _isExpiredUrlError(message) &&
+        _midStreamRetryTrackId != retryKey) {
+      _midStreamRetryTrackId = retryKey;
+      final resumeAt = _lastPosition;
+      final quality = LibraryStore.instance.audioQuality;
+      _evictStreamCache(active, quality);
+      AppLog.instance.warn(
+        'player',
+        'native mid-stream 403/410 for ${active.id}; refreshing at '
+            '${resumeAt.inMilliseconds}ms',
+      );
+      final retryToken = _loadToken;
+      final removeFuture = isAppleMusicSource(active.source)
+          ? Future<void>.value()
+          : SongCacheManager.instance.remove(active.id, source: active.source);
+      unawaited(
+        removeFuture.then((_) {
+          if (retryToken != _loadToken ||
+              !_playIntent ||
+              current == null ||
+              _trackIdentity(current!) != retryKey) {
+            return;
+          }
+          unawaited(
+            _loadCurrent(
+              autoAdvance: true,
+              isRetry: true,
+              initialPosition: resumeAt,
+            ),
+          );
+        }),
+      );
+      return;
+    }
+    _loading = false;
+    _error = message;
+    _playIntent = false;
+    _needsReload = true;
+    _nativePlaying = false;
+    _nativePlayWhenReady = false;
+    _processing = ProcessingState.idle;
+    AppLog.instance
+        .warn('player', 'native DRM error for ${active.id}: $message');
+    _emitProgress(force: true);
+    notifyListeners();
+    _publishState();
+  }
+
+  Future<void> _stopNativePlayback({bool force = false}) async {
+    final stopNative = _usingNativeDrm || _nativePreparing || force;
+    if (stopNative) {
+      try {
+        await NativeDrmPlayer.instance.stop();
+      } catch (_) {}
+    }
+    _usingNativeDrm = false;
+    _nativePreparing = false;
+    _nativePlaying = false;
+    _nativePlayWhenReady = false;
+    _nativeCompletedHandled = false;
+    if (stopNative) _onAudioSessionIdChanged(null);
   }
 
   void _maybeScheduleSessionSave() {
@@ -344,35 +625,54 @@ class PlayerController extends ChangeNotifier {
     );
   }
 
-  Future<void> _saveSessionNow() async {
-    try {
-      final base = await filesDir();
-      final target = File('$base/session.json');
-      if (_queue.isEmpty || _index < 0 || _index >= _queue.length) {
-        if (await target.exists()) await target.delete();
-        return;
-      }
-      final half = _maxPersistedQueue ~/ 2;
-      final start = math.max(0, _index - half);
-      final end = math.min(_queue.length, start + _maxPersistedQueue);
-      final sliced = _queue.sublist(start, end);
-      final adjustedIndex = _index - start;
-      final posMs = _pendingRestoreTrackId == current?.id &&
-              _pendingRestorePosition != null
-          ? _pendingRestorePosition!.inMilliseconds
-          : _lastPosition.inMilliseconds;
-      final payload = jsonEncode({
-        'queue': sliced.map((t) => t.toJson()).toList(),
-        'index': adjustedIndex,
-        'positionMs': posMs,
-        'shuffle': _shuffle,
-        'loopMode': _loopMode.name,
-        'queueContext': _queueContext,
-      });
-      final tmp = File('$base/session.json.tmp');
-      await tmp.writeAsString(payload, flush: true);
-      await tmp.rename(target.path);
-    } catch (_) {}
+  Future<void> _saveSessionNow() {
+    _sessionSaveTail =
+        _sessionSaveTail.then<void>((_) {}, onError: (_) {}).then((_) async {
+      try {
+        final base = await filesDir();
+        final target = File('$base/session.json');
+        if (_queue.isEmpty || _index < 0 || _index >= _queue.length) {
+          if (await target.exists()) await target.delete();
+          return;
+        }
+        final active = current;
+        if (active == null || isAppleMusicSource(active.source)) {
+          // Apple Music is online streaming only; never persist its queue.
+          if (await target.exists()) await target.delete();
+          return;
+        }
+        final half = _maxPersistedQueue ~/ 2;
+        final start = math.max(0, _index - half);
+        final end = math.min(_queue.length, start + _maxPersistedQueue);
+        final sliced = _queue
+            .sublist(start, end)
+            .where((t) => !isAppleMusicSource(t.source))
+            .toList();
+        final adjustedIndex = sliced.indexWhere(
+          (t) => t.id == active.id && t.source == active.source,
+        );
+        if (sliced.isEmpty || adjustedIndex < 0) {
+          if (await target.exists()) await target.delete();
+          return;
+        }
+        final posMs = _pendingRestoreTrackId == current?.id &&
+                _pendingRestorePosition != null
+            ? _pendingRestorePosition!.inMilliseconds
+            : _lastPosition.inMilliseconds;
+        final payload = jsonEncode({
+          'queue': sliced.map((t) => t.toJson()).toList(),
+          'index': adjustedIndex,
+          'positionMs': posMs,
+          'shuffle': _shuffle,
+          'loopMode': _loopMode.name,
+          'queueContext': _queueContext,
+        });
+        final tmp = File('$base/session.json.tmp');
+        await tmp.writeAsString(payload, flush: true);
+        await tmp.rename(target.path);
+      } catch (_) {}
+    });
+    return _sessionSaveTail;
   }
 
   Future<void> _restoreSession() async {
@@ -390,7 +690,9 @@ class PlayerController extends ChangeNotifier {
       final restored = ((data['queue'] as List?) ?? const [])
           .whereType<Map>()
           .map((e) => Track.fromJson(Map<String, dynamic>.from(e)))
-          .where((t) => t.id.isNotEmpty)
+          .where(
+            (t) => t.id.isNotEmpty && !isAppleMusicSource(t.source),
+          )
           .toList();
       if (restored.isEmpty) return;
       final rawIdx = (data['index'] as num?)?.toInt() ?? 0;
@@ -456,6 +758,12 @@ class PlayerController extends ChangeNotifier {
   void _evictStreamCache(Track track, String quality) {
     _streamCache.remove(_streamCacheKey(track, quality));
     _latestStreamCache.remove(_trackIdentity(track));
+  }
+
+  void _evictAppleStreamCache() {
+    final prefix = '$kAppleMusicSource|';
+    _streamCache.removeWhere((key, _) => key.startsWith(prefix));
+    _latestStreamCache.removeWhere((key, _) => key.startsWith(prefix));
   }
 
   /// Fetches lyrics for [trackId] via the extension that supplied it first,
@@ -583,7 +891,7 @@ class PlayerController extends ChangeNotifier {
     if (_lastStreamInfo == null && !_playingFromCache && !_playingOffline) {
       return;
     }
-    final posMs = _player.position.inMilliseconds;
+    final posMs = _playbackPosition.inMilliseconds;
     final totalMs = _duration.inMilliseconds > 0
         ? _duration.inMilliseconds
         : outgoing.durationMs;
@@ -610,13 +918,17 @@ class PlayerController extends ChangeNotifier {
     if (current != null && current!.id != track.id) {
       _captureOutgoingOutcome();
     }
+    _appleAuthPrompted = false;
     AppLog.instance.info(
       'player',
       'playTrack ${track.id} "${track.name}" '
           '(queue=${startRadio ? 1 : (queue?.length ?? _queue.length)}, ctx=${contextLabel ?? (startRadio ? 'Radio' : '-')})',
     );
+    final previousIndex = _index;
     _shuffleHistory.clear();
+    final targetKey = _trackIdentity(track);
     if (!startRadio && queue != null && queue.isNotEmpty) {
+      _queueEpoch++;
       _explicitQueue = true;
       _radioStartIndex = -1;
       _queueContext = contextLabel ?? 'Queue';
@@ -626,18 +938,24 @@ class PlayerController extends ChangeNotifier {
       if (index != null && index >= 0 && index < _queue.length) {
         _index = index;
       } else {
-        _index = _queue.indexWhere((entry) => entry.id == track.id);
+        _index =
+            _queue.indexWhere((entry) => _trackIdentity(entry) == targetKey);
         if (_index < 0) {
           _queue.insert(0, track);
           _index = 0;
         }
       }
-    } else if (!startRadio && _queue.any((entry) => entry.id == track.id)) {
-      _index = _queue.indexWhere((entry) => entry.id == track.id);
+      _lastSkipDirection = 1;
+    } else if (!startRadio &&
+        _queue.any((entry) => _trackIdentity(entry) == targetKey)) {
+      _index = _queue.indexWhere((entry) => _trackIdentity(entry) == targetKey);
+      _lastSkipDirection =
+          (previousIndex >= 0 && _index < previousIndex) ? -1 : 1;
       if (contextLabel != null && contextLabel.isNotEmpty) {
         _queueContext = contextLabel;
       }
     } else {
+      _queueEpoch++;
       _explicitQueue = false;
       _radioStartIndex = -1;
       _queueContext = contextLabel ?? 'Radio • ${track.name}';
@@ -645,6 +963,7 @@ class PlayerController extends ChangeNotifier {
         ..clear()
         ..add(track);
       _index = 0;
+      _lastSkipDirection = 1;
     }
     _recommendationSeedId = null;
     _pendingRestoreTrackId = null;
@@ -657,7 +976,9 @@ class PlayerController extends ChangeNotifier {
   /// radio/autoplay mode.
   Future<void> jumpToQueueIndex(int index) async {
     if (index < 0 || index >= _queue.length) return;
+    _appleAuthPrompted = false;
     if (_index >= 0 && _index != index) {
+      _lastSkipDirection = index > _index ? 1 : -1;
       _captureOutgoingOutcome();
       _pushShuffleHistory(_index);
     }
@@ -670,6 +991,7 @@ class PlayerController extends ChangeNotifier {
 
   Future<void> retryCurrent() async {
     if (current == null) return;
+    _appleAuthPrompted = false;
     await _loadCurrent();
   }
 
@@ -677,8 +999,11 @@ class PlayerController extends ChangeNotifier {
   Future<void> refreshCurrentStream() async {
     final track = current;
     if (track == null) return;
+    _appleAuthPrompted = false;
     _evictStreamCache(track, LibraryStore.instance.audioQuality);
-    await SongCacheManager.instance.remove(track.id, source: track.source);
+    if (!isAppleMusicSource(track.source)) {
+      await SongCacheManager.instance.remove(track.id, source: track.source);
+    }
     await _loadCurrent();
   }
 
@@ -686,7 +1011,11 @@ class PlayerController extends ChangeNotifier {
     final safe = value.clamp(0.5, 2.0);
     _speed = safe;
     try {
-      await _player.setSpeed(safe);
+      if (_usingNativeDrm) {
+        await NativeDrmPlayer.instance.setSpeed(safe);
+      } else {
+        await _player.setSpeed(safe);
+      }
     } catch (error, stack) {
       AppLog.instance.warn(
         'player',
@@ -699,7 +1028,148 @@ class PlayerController extends ChangeNotifier {
     _publishState();
   }
 
+  Future<void> setVolume(double value) async {
+    final safe = value.clamp(0.0, 1.0);
+    _volume = safe;
+    try {
+      if (_usingNativeDrm) {
+        await NativeDrmPlayer.instance.setVolume(safe);
+      } else {
+        await _player.setVolume(safe);
+      }
+    } catch (error, stack) {
+      AppLog.instance.warn(
+        'player',
+        'setVolume failed',
+        error: error,
+        stack: stack,
+      );
+    }
+    notifyListeners();
+    _publishState();
+  }
+
   /// Resolves a stream URL using the in-memory cache when still valid.
+  Future<bool> _appleMusicTokenConfigured(BackendClient backend) async {
+    try {
+      final payload = await backend.settingsPayloadFor(kAppleMusicSource);
+      final settings = payload['settings'];
+      if (settings is Map && '${settings['appleQuality'] ?? ''}' == 'Preview') {
+        return true;
+      }
+      final secrets = payload['secretsSet'];
+      if (secrets is List &&
+          secrets.any((entry) => '$entry' == 'appleMediaUserToken')) {
+        return true;
+      }
+    } catch (_) {
+      // Treat an unreadable settings payload as not connected.
+    }
+    return false;
+  }
+
+  /// Called after Apple Music authorization succeeds, including when the user
+  /// connects from extension settings. Drops cached Apple stream metadata so
+  /// the new credentials are used and clears any stale Reconnect state.
+  void onAppleMusicAccountConnected() {
+    _appleAuthPrompted = false;
+    _evictAppleStreamCache();
+    final active = current;
+    if (!_appleAuthRequired ||
+        active == null ||
+        !isAppleMusicSource(active.source)) {
+      return;
+    }
+    _appleAuthRequired = false;
+    _error = null;
+    _needsReload = true;
+    _nativePlaying = false;
+    _nativePlayWhenReady = false;
+    _processing = ProcessingState.idle;
+    notifyListeners();
+    _publishState();
+  }
+
+  Future<bool> _connectAppleMusicAccount(
+    BackendClient backend, {
+    bool prompt = false,
+  }) async {
+    if (_appleAuthBusy) return false;
+    _appleAuthBusy = true;
+    notifyListeners();
+    try {
+      await AppleMusicAuthService.connect(backend);
+      onAppleMusicAccountConnected();
+      AppLog.instance.info('player', 'Apple Music account connected');
+      return true;
+    } on PlatformException catch (error) {
+      if (prompt) {
+        AppLog.instance.info(
+          'player',
+          'Apple Music authorization closed (${error.code})',
+        );
+      }
+      return false;
+    } catch (error, stack) {
+      AppLog.instance.warn(
+        'player',
+        'Apple Music authorization failed',
+        error: error,
+        stack: stack,
+      );
+      return false;
+    } finally {
+      _appleAuthBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> reconnectAppleMusicAndRetry() async {
+    final backend = _backend;
+    final active = current;
+    if (backend == null || active == null || _appleAuthBusy) return;
+    if (AppleMusicAuthService.hasSharedOwnerSession) {
+      await AppleMusicAuthService.applySharedOwnerSession(backend);
+      _appleAuthRequired = false;
+      _error = null;
+      _evictStreamCache(active, LibraryStore.instance.audioQuality);
+      await retryCurrent();
+      return;
+    }
+    final connected = await _connectAppleMusicAccount(backend);
+    if (!connected) {
+      if (current != null && isAppleMusicSource(current!.source)) {
+        _appleAuthRequired = true;
+        _error = 'Apple Music sign-in is required. Tap Reconnect to try again.';
+        _playIntent = false;
+        _needsReload = true;
+        _nativePlaying = false;
+        _nativePlayWhenReady = false;
+        _processing = ProcessingState.idle;
+        notifyListeners();
+        _publishState();
+      }
+      return;
+    }
+    _appleAuthRequired = false;
+    _error = null;
+    final track = current;
+    if (track != null) {
+      _evictStreamCache(track, LibraryStore.instance.audioQuality);
+    }
+    await retryCurrent();
+  }
+
+  bool _isAppleAuthError(String message) {
+    final text = message.toLowerCase();
+    return text.contains('2002') ||
+        text.contains('session has ended') ||
+        text.contains('sign in again') ||
+        text.contains('media-user-token') ||
+        text.contains('not authorized') ||
+        text.contains('unauthorized');
+  }
+
   Future<StreamInfo> _resolveStream(
     Track track,
     String quality, {
@@ -781,7 +1251,9 @@ class PlayerController extends ChangeNotifier {
     final backend = _backend;
     if (track == null || backend == null) return false;
 
-    final token = ++_loadToken;
+    final isAppleTrack = isAppleMusicSource(track.source);
+    var nativeLoadStarted = false;
+    final token = isRetry ? _loadToken : ++_loadToken;
     final stopwatch = Stopwatch()..start();
     final restorePos = initialPosition ??
         (!autoAdvance && !isRetry && _pendingRestoreTrackId == track.id
@@ -798,6 +1270,7 @@ class PlayerController extends ChangeNotifier {
     _playingFromCache = false;
     _playingOffline = false;
     _error = null;
+    _appleAuthRequired = false;
     _pauseAckDeadlineMs = 0;
     _playIntent = true;
     _duration = track.durationMs > 0
@@ -826,6 +1299,9 @@ class PlayerController extends ChangeNotifier {
     }
 
     try {
+      if (_usingNativeDrm || _nativePreparing) {
+        await _stopNativePlayback();
+      }
       if (_processing != ProcessingState.idle) {
         try {
           await _player.pause();
@@ -835,19 +1311,20 @@ class PlayerController extends ChangeNotifier {
 
       final quality = LibraryStore.instance.audioQuality;
       OfflineAudio? offline;
-      if (!track.id.startsWith('local:')) {
+      if (!isAppleTrack && !track.id.startsWith('local:')) {
         offline = await DownloadsManager.instance.getPlayable(
           track.id,
           source: track.source,
         );
         if (token != _loadToken) return false;
       }
-      final cached = (track.id.startsWith('local:') || offline != null)
-          ? null
-          : await SongCacheManager.instance.getCached(
-              track.id,
-              source: track.source,
-            );
+      final cached =
+          (isAppleTrack || track.id.startsWith('local:') || offline != null)
+              ? null
+              : await SongCacheManager.instance.getCached(
+                  track.id,
+                  source: track.source,
+                );
       if (token != _loadToken) return false;
 
       StreamInfo? info;
@@ -920,6 +1397,43 @@ class PlayerController extends ChangeNotifier {
       }
 
       if (!playedFromCache && !playedOffline) {
+        if (isAppleTrack) {
+          var tokenConfigured = await _appleMusicTokenConfigured(backend);
+          if (token != _loadToken) return false;
+          if (!tokenConfigured && AppleMusicAuthService.hasSharedOwnerSession) {
+            await AppleMusicAuthService.applySharedOwnerSession(backend);
+            if (token != _loadToken) return false;
+            tokenConfigured = await _appleMusicTokenConfigured(backend);
+            if (token != _loadToken) return false;
+          }
+          if (!tokenConfigured &&
+              !AppleMusicAuthService.hasSharedOwnerSession &&
+              !_appleAuthPrompted &&
+              !_appleAuthBusy) {
+            _appleAuthPrompted = true;
+            await _connectAppleMusicAccount(backend, prompt: true);
+            if (token != _loadToken) return false;
+            tokenConfigured = await _appleMusicTokenConfigured(backend);
+            if (token != _loadToken) return false;
+          }
+          if (!tokenConfigured) {
+            final shared = AppleMusicAuthService.hasSharedOwnerSession;
+            _loading = false;
+            _appleAuthRequired = !shared;
+            _error = shared
+                ? 'Apple Music is temporarily unavailable. Please try again later.'
+                : 'Apple Music sign-in is required. Tap Reconnect to sign in again.';
+            _playIntent = false;
+            _needsReload = true;
+            _nativePlaying = false;
+            _nativePlayWhenReady = false;
+            _processing = ProcessingState.idle;
+            _emitProgress(force: true);
+            _publishState();
+            notifyListeners();
+            return false;
+          }
+        }
         info = await _resolveStream(track, quality);
         if (token != _loadToken) {
           AppLog.instance.debug('player', 'stale load ignored for ${track.id}');
@@ -950,20 +1464,84 @@ class PlayerController extends ChangeNotifier {
         final effectiveHeaders = headers.isEmpty ? null : headers;
 
         if (info.needsDrm) {
-          // Widevine DRM (Amazon Music) cannot be played by just_audio: it has
-          // no DRM support (ryanheise/just_audio#468, still open) — there is
-          // no DrmConfig/DrmType in its Dart API, and DashAudioSource only
-          // accepts {headers, tag, duration}. Real playback needs a native
-          // Media3/ExoPlayer path (MediaItem.DrmConfiguration +
-          // C.WIDEVINE_UUID) behind a MethodChannel, which is future work
-          // for when the Amazon backend (amz.dezalty.com) is back.
+          if (!isAppleTrack) {
+            // Widevine DRM for non-Apple providers is not wired to the native
+            // player (which carries Apple-specific license exchange logic).
+            AppLog.instance.info(
+              'drm',
+              'Widevine stream ${track.id} unsupported by just_audio '
+                  '(license=${info.licenseServerUrl}, type=${info.streamType})',
+            );
+            throw Exception(
+              'This track is Widevine DRM-protected and cannot be played yet',
+            );
+          }
+          if (!Platform.isAndroid) {
+            throw Exception(
+              'Apple Music DRM playback is only available on Android',
+            );
+          }
+          final masterUrl = info.manifestUrl.isNotEmpty
+              ? info.manifestUrl
+              : (info.hlsMasterUrl.isNotEmpty
+                  ? info.hlsMasterUrl
+                  : (info.hlsUrl.isNotEmpty ? info.hlsUrl : info.url));
+          if (masterUrl.isEmpty) {
+            throw Exception('Apple Music stream has no HLS manifest URL');
+          }
+          final props = info.keyRequestProperties;
+          final nativeArgs = <String, dynamic>{
+            'masterUrl': masterUrl,
+            'licenseServerUrl': info.licenseServerUrl,
+            'pssh': info.pssh,
+            'keyRequestProperties': props,
+            'headers': headers,
+            'adamId': props['adamId']?.isNotEmpty == true
+                ? props['adamId']
+                : track.id,
+            'library': props['library'] == '1',
+            'positionMs': (restorePos ?? Duration.zero).inMilliseconds,
+            'speed': _speed,
+            'volume': _volume,
+            'playWhenReady': _playIntent,
+            'title': merged.name,
+            'artist': merged.artists,
+            'coverUrl': merged.images.isNotEmpty
+                ? originalArtworkUrl(merged.images)
+                : '',
+          };
+          _nativePreparing = true;
+          nativeLoadStarted = true;
+          try {
+            await NativeDrmPlayer.instance.load(nativeArgs);
+          } on PlatformException catch (error) {
+            throw Exception(
+              '${error.message ?? error.code}'
+                  .replaceFirst(RegExp(r'^Exception:\s*'), ''),
+            );
+          } finally {
+            if (token == _loadToken) _nativePreparing = false;
+          }
+          if (token != _loadToken) {
+            await _stopNativePlayback(force: true);
+            return false;
+          }
+          _usingNativeDrm = true;
+          _nativeCompletedHandled = false;
+          _nativePlaying = false;
+          _nativePlayWhenReady = _playIntent;
+          _lastPosition = restorePos ?? Duration.zero;
+          _lastBuffered = Duration.zero;
+          try {
+            final state = await NativeDrmPlayer.instance.getState();
+            if (state.isNotEmpty) {
+              _applyNativeDrmState(state);
+            }
+          } catch (_) {}
           AppLog.instance.info(
             'drm',
-            'Widevine stream ${track.id} unsupported by just_audio '
-                '(license=${info.licenseServerUrl}, type=${info.streamType})',
-          );
-          throw Exception(
-            'This track is Widevine DRM-protected and cannot be played yet',
+            'native Apple Widevine playback loading ${merged.id} '
+                'type=${info.streamType} quality=${info.quality}',
           );
         } else if (info.isHls) {
           final uri = Uri.parse(info.hlsSourceUri);
@@ -1010,32 +1588,35 @@ class PlayerController extends ChangeNotifier {
         return false;
       }
 
-      if (restorePos != null && restorePos > Duration.zero) {
-        try {
-          await _player.seek(restorePos);
-          _lastPosition = restorePos;
-          _emitProgress(force: true);
-        } catch (_) {}
-      } else {
-        if (_player.position > const Duration(milliseconds: 500)) {
+      if (!_usingNativeDrm) {
+        if (restorePos != null && restorePos > Duration.zero) {
           try {
-            await _player.seek(Duration.zero);
+            await _player.seek(restorePos);
+            _lastPosition = restorePos;
+            _emitProgress(force: true);
+          } catch (_) {}
+        } else {
+          if (_player.position > const Duration(milliseconds: 500)) {
+            try {
+              await _player.seek(Duration.zero);
+            } catch (_) {}
+          }
+          _lastPosition = Duration.zero;
+          _emitProgress(force: true);
+        }
+
+        if (_speed != 1.0) {
+          try {
+            await _player.setSpeed(_speed);
           } catch (_) {}
         }
-        _lastPosition = Duration.zero;
-        _emitProgress(force: true);
-      }
-
-      if (_speed != 1.0) {
-        try {
-          await _player.setSpeed(_speed);
-        } catch (_) {}
       }
 
       AppLog.instance.info(
         'player',
         'source ready ${merged.id} in ${stopwatch.elapsedMilliseconds}ms '
-            '(cached=$playedFromCache offline=$playedOffline)',
+            '(cached=$playedFromCache offline=$playedOffline '
+            'nativeDrm=$_usingNativeDrm)',
       );
       if (_playIntent) {
         await _startPlayback(restartIfPlaying: true);
@@ -1057,12 +1638,18 @@ class PlayerController extends ChangeNotifier {
       // DRM-protected streams cannot be cached as plain files (they need the
       // license server to decrypt), so skip caching for those.
       final keep = _keepCacheIds();
-      final hasOfflineCopy = playedOffline ||
-          DownloadsManager.instance.isDownloadedSync(
-            track.id,
-            source: track.source,
-          );
-      if (hasOfflineCopy) {
+      final hasOfflineCopy = !isAppleTrack &&
+          (playedOffline ||
+              DownloadsManager.instance.isDownloadedSync(
+                track.id,
+                source: track.source,
+              ));
+      if (isAppleTrack) {
+        AppLog.instance.info(
+          'cache',
+          'skipping cache for online-only Apple Music track ${track.id}',
+        );
+      } else if (hasOfflineCopy) {
         AppLog.instance.debug(
           'cache',
           'skipping temp cache prefetch for offline song ${track.id}',
@@ -1086,12 +1673,16 @@ class PlayerController extends ChangeNotifier {
         Future<void>.delayed(const Duration(milliseconds: 250)).then((_) {
           if (token != _loadToken) return;
           unawaited(_ensureRecommendations());
-          _prefetchUpcoming(token, keep);
+          _prefetchUpcoming(token, _keepCacheIds());
         }),
       );
       return true;
     } on PlayerInterruptedException catch (e) {
       if (token != _loadToken) return false;
+      _loading = false;
+      if (!autoAdvance) _playIntent = false;
+      _publishState();
+      notifyListeners();
       AppLog.instance.debug(
         'player',
         'load interrupted for ${track.id}: ${e.message}',
@@ -1099,16 +1690,24 @@ class PlayerController extends ChangeNotifier {
       return false;
     } catch (error, stack) {
       if (token != _loadToken) return false;
+      if (_nativePreparing || _usingNativeDrm || nativeLoadStarted) {
+        final wasNative = _usingNativeDrm || nativeLoadStarted;
+        await _stopNativePlayback(force: nativeLoadStarted);
+        if (wasNative) _processing = ProcessingState.idle;
+      }
       // Retry once with a freshly resolved URL on HTTP 403 / 410 expiry.
       if (!isRetry &&
           !track.id.startsWith('local:') &&
           _isExpiredUrlError(error)) {
         final quality = LibraryStore.instance.audioQuality;
         _evictStreamCache(track, quality);
-        await SongCacheManager.instance.remove(
-          track.id,
-          source: track.source,
-        );
+        if (!isAppleTrack) {
+          await SongCacheManager.instance.remove(
+            track.id,
+            source: track.source,
+          );
+        }
+        if (token != _loadToken) return false;
         AppLog.instance.warn(
           'player',
           'expired stream (403/410) for ${track.id}; retrying once with fresh URL',
@@ -1120,16 +1719,31 @@ class PlayerController extends ChangeNotifier {
         );
       }
       _loading = false;
-      _error = error.toString().replaceFirst(RegExp(r'^Exception:\s*'), '');
+      final message =
+          error.toString().replaceFirst(RegExp(r'^Exception:\s*'), '');
+      if (isAppleTrack && _isAppleAuthError(message)) {
+        final shared = AppleMusicAuthService.hasSharedOwnerSession;
+        _appleAuthRequired = !shared;
+        _error = shared
+            ? 'Apple Music session is unavailable. Please try again later or update the app.'
+            : 'Apple Music sign-in is required. Tap Reconnect to sign in again.';
+        _playIntent = false;
+        _needsReload = true;
+        _nativePlaying = false;
+        _nativePlayWhenReady = false;
+        _processing = ProcessingState.idle;
+      } else {
+        _error = message;
+        if (!autoAdvance) {
+          _playIntent = false;
+        }
+      }
       AppLog.instance.error(
         'player',
         'load failed ${track.id} after ${stopwatch.elapsedMilliseconds}ms',
         error,
         stack,
       );
-      if (!autoAdvance) {
-        _playIntent = false;
-      }
       _playingOffline = false;
       _publishState();
       notifyListeners();
@@ -1183,6 +1797,30 @@ class PlayerController extends ChangeNotifier {
   Future<void> _startPlayback({bool restartIfPlaying = false}) async {
     final token = _loadToken;
     _pauseAckDeadlineMs = 0;
+    if (_usingNativeDrm) {
+      _startAckDeadlineMs = DateTime.now().millisecondsSinceEpoch + 800;
+      unawaited(() async {
+        try {
+          _nativeCompletedHandled = false;
+          await NativeDrmPlayer.instance.play();
+        } catch (error, stack) {
+          if (token != _loadToken) return;
+          _startAckDeadlineMs = 0;
+          _loading = false;
+          _playIntent = false;
+          _error = error.toString().replaceFirst(RegExp(r'^Exception:\s*'), '');
+          AppLog.instance.error(
+            'player',
+            'native player.play() failed',
+            error,
+            stack,
+          );
+          _publishState();
+          notifyListeners();
+        }
+      }());
+      return;
+    }
     if (restartIfPlaying && _player.playing) {
       await _player.pause();
       if (token != _loadToken || !_playIntent) return;
@@ -1270,8 +1908,10 @@ class PlayerController extends ChangeNotifier {
     _advancing = true;
     final token = _loadToken;
     try {
-      final duration = _player.duration;
-      final position = _player.position;
+      final duration = _usingNativeDrm
+          ? (_duration > Duration.zero ? _duration : null)
+          : _player.duration;
+      final position = _playbackPosition;
       final expectedMs = current?.durationMs ?? 0;
       final expected =
           expectedMs > 0 ? Duration(milliseconds: expectedMs) : null;
@@ -1290,7 +1930,7 @@ class PlayerController extends ChangeNotifier {
         await Future<void>.delayed(_completedVerifyDelay);
         if (!_playIntent || _loading || token != _loadToken) return;
         if (_processing != ProcessingState.completed) {
-          if (!_player.playing) {
+          if (!_playerIsPlaying) {
             _playIntent = false;
             notifyListeners();
             _publishState();
@@ -1315,8 +1955,11 @@ class PlayerController extends ChangeNotifier {
         }
         // If we were streaming remotely and the full song finished caching
         // during playback, switch transparently to local disk so Repeat has
-        // zero re-buffering!
-        if (track != null && !_playingFromCache && !_playingOffline) {
+        // zero re-buffering! Online-only Apple Music tracks are never cached.
+        if (track != null &&
+            !_playingFromCache &&
+            !_playingOffline &&
+            !isAppleMusicSource(track.source)) {
           final cached = track.id.startsWith('local:')
               ? null
               : await SongCacheManager.instance.getCached(
@@ -1354,11 +1997,18 @@ class PlayerController extends ChangeNotifier {
           }
         }
         AppLog.instance.info('player', 'repeat one: replaying');
-        await _player.seek(Duration.zero);
-        if (_playIntent) {
-          _publishState();
-          await _startPlayback();
-        }
+        if (token != _loadToken || !_playIntent) return;
+        try {
+          if (_usingNativeDrm) {
+            await NativeDrmPlayer.instance.seek(Duration.zero);
+          } else {
+            await _player.seek(Duration.zero);
+          }
+        } catch (_) {}
+        if (token != _loadToken || !_playIntent) return;
+        _nativeCompletedHandled = false;
+        _publishState();
+        await _startPlayback();
         return;
       }
       final finishedTrack = current;
@@ -1384,6 +2034,8 @@ class PlayerController extends ChangeNotifier {
     if (!force && remaining > 4) return;
     if (!force && _recommendationSeedId == seed.id && remaining > 1) return;
 
+    final epoch = _queueEpoch;
+    final tokenBeforeRecs = _loadToken;
     _loadingRecommendations = true;
     try {
       final store = LibraryStore.instance;
@@ -1404,6 +2056,11 @@ class PlayerController extends ChangeNotifier {
         args: [seed.id, 15, exclude, profile],
         source: seed.source,
       );
+      if (epoch != _queueEpoch ||
+          tokenBeforeRecs != _loadToken ||
+          _queue.isEmpty) {
+        return;
+      }
       final seen = _queue.map((t) => t.id).toSet();
       final added = <Track>[];
       bool isSuppressed(Track t) {
@@ -1437,6 +2094,11 @@ class PlayerController extends ChangeNotifier {
           args: ['${seed.artists} songs', 15],
           source: seed.source,
         );
+        if (epoch != _queueEpoch ||
+            tokenBeforeRecs != _loadToken ||
+            _queue.isEmpty) {
+          return;
+        }
         if (fallbackRaw is List) {
           for (final item in fallbackRaw) {
             if (item is! Map) continue;
@@ -1516,7 +2178,10 @@ class PlayerController extends ChangeNotifier {
       candidates.add(_queue[next]);
     }
 
-    unawaited(SongCacheManager.instance.evictExcept(keep));
+    final active = current;
+    if (active == null || !isAppleMusicSource(active.source)) {
+      unawaited(SongCacheManager.instance.evictExcept(keep));
+    }
     // Chain sequentially so we don't overwhelm the QuickJS thread while still
     // downloading HLS segments in 6-way parallel per song!
     unawaited(() async {
@@ -1540,6 +2205,11 @@ class PlayerController extends ChangeNotifier {
       unawaited(_enrichTrack(track));
     }
     if (track.id.startsWith('local:')) return;
+    if (isAppleMusicSource(track.source)) {
+      // Online streaming only: never resolve, pre-cache, or download Apple
+      // Music tracks (including clear preview fallbacks).
+      return;
+    }
     if (DownloadsManager.instance.isDownloadedSync(
       track.id,
       source: track.source,
@@ -1630,8 +2300,14 @@ class PlayerController extends ChangeNotifier {
       _playingOffline = false;
       _error = null;
       _duration = Duration.zero;
+      _lastPosition = Duration.zero;
+      _lastBuffered = Duration.zero;
+      _lastStreamInfo = null;
       _loadToken++;
+      _queueEpoch++;
+      unawaited(_stopNativePlayback());
       unawaited(_player.stop());
+      _emitProgress(force: true);
       notifyListeners();
       _publishState();
       _publishQueue();
@@ -1655,8 +2331,13 @@ class PlayerController extends ChangeNotifier {
         _needsReload = true;
         _playingFromCache = false;
         _playingOffline = false;
+        _lastPosition = Duration.zero;
+        _lastBuffered = Duration.zero;
+        _lastStreamInfo = null;
+        unawaited(_stopNativePlayback());
         unawaited(_player.stop());
         _processing = ProcessingState.idle;
+        _emitProgress(force: true);
         _publishNowPlaying(nextTrack);
         _publishState();
       }
@@ -1737,6 +2418,7 @@ class PlayerController extends ChangeNotifier {
   }
 
   void clearQueue({bool keepCurrent = true}) {
+    _queueEpoch++;
     _shuffleHistory.clear();
     _radioStartIndex = -1;
     if (keepCurrent && current != null) {
@@ -1755,9 +2437,14 @@ class PlayerController extends ChangeNotifier {
       _playingOffline = false;
       _error = null;
       _duration = Duration.zero;
+      _lastPosition = Duration.zero;
+      _lastBuffered = Duration.zero;
+      _lastStreamInfo = null;
       _loadToken++;
+      unawaited(_stopNativePlayback());
       unawaited(_player.stop());
       _processing = ProcessingState.idle;
+      _emitProgress(force: true);
     }
     _publishQueue();
     _publishState();
@@ -1805,7 +2492,10 @@ class PlayerController extends ChangeNotifier {
 
   Future<void> _advance({required bool auto}) async {
     if (_queue.isEmpty) return;
-    if (!auto) _captureOutgoingOutcome();
+    if (!auto) {
+      _appleAuthPrompted = false;
+      _captureOutgoingOutcome();
+    }
     final previousIndex = _index;
     AppLog.instance.info(
       'player',
@@ -1823,7 +2513,14 @@ class PlayerController extends ChangeNotifier {
         // when Autoplay is ON (even after an album/playlist ends!).
         if (_autoplayRecommendations) {
           final beforeLen = _queue.length;
+          final epochBefore = _queueEpoch;
+          final tokenBeforeRecs = _loadToken;
           await _ensureRecommendations(force: true);
+          if (epochBefore != _queueEpoch ||
+              tokenBeforeRecs != _loadToken ||
+              (auto && !_playIntent)) {
+            return;
+          }
           next = _nextIndex(excluding: failed, wrapAllowed: false);
           if (next == null && _queue.length == beforeLen) {
             // If radio returned completely empty, loop the queue if >1 song so
@@ -1850,6 +2547,7 @@ class PlayerController extends ChangeNotifier {
       if (previousIndex >= 0 && previousIndex != next) {
         _pushShuffleHistory(previousIndex);
       }
+      _lastSkipDirection = 1;
       _index = next;
       final tokenBefore = _loadToken;
       final loaded = await _loadCurrent(autoAdvance: auto);
@@ -1874,21 +2572,25 @@ class PlayerController extends ChangeNotifier {
 
   Future<void> previous() async {
     if (_queue.isEmpty) return;
-    if (_player.position > const Duration(seconds: 4)) {
+    _appleAuthPrompted = false;
+    if (_playbackPosition > const Duration(seconds: 4)) {
       await seek(Duration.zero);
       return;
     }
     if (_shuffle && _shuffleHistory.isNotEmpty) {
       final prev = _shuffleHistory.removeLast();
       if (prev >= 0 && prev < _queue.length) {
+        _lastSkipDirection = -1;
         _index = prev;
         await _loadCurrent();
         return;
       }
     }
     if (_index > 0) {
+      _lastSkipDirection = -1;
       _index--;
     } else if (_loopMode == LoopMode.all) {
+      _lastSkipDirection = -1;
       _index = _queue.length - 1;
     } else {
       await seek(Duration.zero);
@@ -1908,18 +2610,21 @@ class PlayerController extends ChangeNotifier {
       return;
     }
     if (_needsReload || _processing == ProcessingState.idle) {
+      _appleAuthPrompted = false;
       await _loadCurrent();
       return;
     }
     if (_processing == ProcessingState.completed) {
-      _loadToken++;
+      final token = ++_loadToken;
       final track = current!;
-      final cached = track.id.startsWith('local:')
-          ? null
-          : await SongCacheManager.instance.getCached(
-              track.id,
-              source: track.source,
-            );
+      final cached =
+          (isAppleMusicSource(track.source) || track.id.startsWith('local:'))
+              ? null
+              : await SongCacheManager.instance.getCached(
+                  track.id,
+                  source: track.source,
+                );
+      if (token != _loadToken || current == null) return;
       if (cached != null && !_playingFromCache && !_playingOffline) {
         try {
           if (cached.isHls) {
@@ -1931,13 +2636,21 @@ class PlayerController extends ChangeNotifier {
               AudioSource.uri(cached.uri, tag: track),
             );
           }
+          if (token != _loadToken) return;
           _playingFromCache = true;
         } catch (_) {
-          await _player.seek(Duration.zero);
+          try {
+            await _player.seek(Duration.zero);
+          } catch (_) {}
         }
       } else {
         try {
-          await _player.seek(Duration.zero);
+          if (_usingNativeDrm) {
+            await NativeDrmPlayer.instance.seek(Duration.zero);
+          } else {
+            await _player.seek(Duration.zero);
+          }
+          _nativeCompletedHandled = false;
         } catch (error, stack) {
           _error = '$error';
           AppLog.instance.error(
@@ -1948,14 +2661,18 @@ class PlayerController extends ChangeNotifier {
           );
         }
       }
+      if (token != _loadToken) return;
     }
     _pauseAckDeadlineMs = 0;
     _playIntent = true;
     notifyListeners();
     _publishState();
     // If ExoPlayer is already actively playing (e.g., UI was out of sync),
-    // avoid pausing/restarting the live audio stream.
-    if (_player.playing && _processing != ProcessingState.completed) {
+    // avoid pausing/restarting the live audio stream. Native play() is
+    // idempotent and state events lag behind commands, so call it directly.
+    if (!_usingNativeDrm &&
+        _player.playing &&
+        _processing != ProcessingState.completed) {
       return;
     }
     await _startPlayback();
@@ -1969,7 +2686,11 @@ class PlayerController extends ChangeNotifier {
     notifyListeners();
     _publishState();
     try {
-      await _player.pause();
+      if (_usingNativeDrm) {
+        await NativeDrmPlayer.instance.pause();
+      } else {
+        await _player.pause();
+      }
     } catch (error, stack) {
       AppLog.instance.error('player', 'player.pause() failed', error, stack);
     }
@@ -1983,12 +2704,16 @@ class PlayerController extends ChangeNotifier {
     _loadToken++;
     _scheduleSessionSave(immediate: true);
     try {
+      if (_usingNativeDrm || _nativePreparing) {
+        await _stopNativePlayback();
+      }
       await _player.stop();
     } catch (error, stack) {
       AppLog.instance.error('player', 'player.stop() failed', error, stack);
     }
     _processing = ProcessingState.idle;
     _lastPosition = Duration.zero;
+    _lastBuffered = Duration.zero;
     _emitProgress(force: true);
     notifyListeners();
     _publishState();
@@ -2025,15 +2750,21 @@ class PlayerController extends ChangeNotifier {
 
   Future<void> seek(Duration position) async {
     try {
+      var clamped = position < Duration.zero ? Duration.zero : position;
+      if (_duration > Duration.zero && clamped > _duration) {
+        clamped = _duration;
+      }
       // Optimistically update progress immediately so scrubbers & synced lyrics
       // never snap back to the old position while ExoPlayer completes the seek.
-      _lastPosition = position;
+      _lastPosition = clamped;
       _seekHoldUntilMs = DateTime.now().millisecondsSinceEpoch + 320;
       _emitProgress(force: true);
-      if (_processing != ProcessingState.idle) {
-        await _player.seek(position);
+      if (_usingNativeDrm) {
+        await NativeDrmPlayer.instance.seek(clamped);
+      } else if (_processing != ProcessingState.idle) {
+        await _player.seek(clamped);
       } else if (_pendingRestoreTrackId == current?.id) {
-        _pendingRestorePosition = position;
+        _pendingRestorePosition = clamped;
       }
       _scheduleSessionSave();
     } catch (error, stack) {
@@ -2131,7 +2862,7 @@ class PlayerController extends ChangeNotifier {
         !_loading &&
         _error == null &&
         _processing == ProcessingState.ready &&
-        _player.playing;
+        _playerIsPlaying;
     listeningRecorder.update(
       active == null ? null : ListeningTrack.fromTrack(active),
       playing: actuallyPlaying,
@@ -2242,9 +2973,10 @@ class PlayerController extends ChangeNotifier {
         androidCompactActionIndices: const [1, 2, 3],
         processingState: state,
         playing: playing,
-        updatePosition: _player.position,
-        bufferedPosition: _player.bufferedPosition,
-        speed: _player.speed,
+        updatePosition: _lastPosition,
+        bufferedPosition:
+            _usingNativeDrm ? _lastBuffered : _player.bufferedPosition,
+        speed: _usingNativeDrm ? _speed : _player.speed,
         repeatMode: repeatMode,
         shuffleMode: _shuffle
             ? AudioServiceShuffleMode.all

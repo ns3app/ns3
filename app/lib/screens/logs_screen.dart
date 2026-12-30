@@ -17,10 +17,12 @@ class _LogsScreenState extends State<LogsScreen> with TickerProviderStateMixin {
   final Map<String, String> _extensionTexts = {};
   bool _loadingLogs = true;
   bool _problemsOnly = false;
+  int _loadSeq = 0;
 
   @override
   void initState() {
     super.initState();
+    _syncTabController();
     _loadLogs();
   }
 
@@ -31,6 +33,7 @@ class _LogsScreenState extends State<LogsScreen> with TickerProviderStateMixin {
   }
 
   Future<void> _loadLogs() async {
+    final seq = ++_loadSeq;
     if (mounted) setState(() => _loadingLogs = true);
     final logs = await AppLog.instance.listExtensionLogs();
     final texts = <String, String>{};
@@ -39,7 +42,7 @@ class _LogsScreenState extends State<LogsScreen> with TickerProviderStateMixin {
         log.extension,
       );
     }
-    if (!mounted) return;
+    if (!mounted || seq != _loadSeq) return;
     setState(() {
       _extensionLogs = logs;
       _extensionTexts
@@ -53,18 +56,30 @@ class _LogsScreenState extends State<LogsScreen> with TickerProviderStateMixin {
   void _syncTabController() {
     final count = _extensionLogs.isEmpty ? 2 : 1 + _extensionLogs.length;
     if (_tabs?.length != count) {
+      final prevIndex = _tabs?.index ?? 0;
       _tabs?.dispose();
-      _tabs = TabController(length: count, vsync: this);
+      _tabs = TabController(
+        length: count,
+        initialIndex: prevIndex.clamp(0, count - 1),
+        vsync: this,
+      );
     }
   }
 
   Future<void> _copyAll() async {
-    final text = await AppLog.instance.exportText();
-    await Clipboard.setData(ClipboardData(text: text));
-    if (!mounted) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('Logs copied to clipboard')));
+    try {
+      final text = await AppLog.instance.exportText();
+      await Clipboard.setData(ClipboardData(text: text));
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Logs copied to clipboard')));
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not copy logs: $error')),
+      );
+    }
   }
 
   Future<void> _clearLogs() async {
@@ -99,7 +114,6 @@ class _LogsScreenState extends State<LogsScreen> with TickerProviderStateMixin {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    _syncTabController();
     final tabs = <Tab>[
       const Tab(height: 36, text: 'App'),
       if (_extensionLogs.isEmpty)

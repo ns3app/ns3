@@ -134,7 +134,9 @@ pub fn verify_signature(payload: &str, signature: &str, public_keys: &[String]) 
 
     let mut had_valid_key = false;
     for encoded in public_keys {
-        let key = parse_public_key(encoded)?;
+        let Ok(key) = parse_public_key(encoded) else {
+            continue;
+        };
         had_valid_key = true;
         if key.verify(payload.as_bytes(), &signature).is_ok() {
             return Ok(());

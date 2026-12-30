@@ -6,6 +6,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde_json::{Map, Value};
@@ -247,18 +248,29 @@ fn load_map(path: &Path) -> Map<String, Value> {
     }
 }
 
+static SETTINGS_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 fn atomic_write(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let counter = SETTINGS_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!(
-        "{}.tmp",
+        "{}.{}.{}.tmp",
         path.extension()
             .and_then(|value| value.to_str())
-            .unwrap_or("json")
+            .unwrap_or("json"),
+        std::process::id(),
+        counter
     ));
-    fs::write(&tmp, content)?;
-    fs::rename(&tmp, path)?;
+    if let Err(err) = fs::write(&tmp, content) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 

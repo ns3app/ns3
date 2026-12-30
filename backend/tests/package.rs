@@ -947,7 +947,12 @@ fn bundled_extensions_pass_manifest_validation() {
     if !dir.exists() {
         return;
     }
-    for name in ["ns3-stream", "ns3-amazon-music", "ns3-source"] {
+    for name in [
+        "ns3-stream",
+        "ns3-amazon-music",
+        "ns3-apple-music",
+        "ns3-source",
+    ] {
         let path = dir.join(format!("{name}.ns3ext"));
         let contents = package::inspect_package(&path)
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
@@ -963,6 +968,17 @@ fn bundled_extensions_pass_manifest_validation() {
             assert!(
                 contents.manifest.secret_keys().contains("accessToken"),
                 "Amazon Music accessToken must be declared secret"
+            );
+        }
+        if name == "ns3-apple-music" {
+            let secrets = contents.manifest.secret_keys();
+            assert!(
+                secrets.contains("appleMediaUserToken"),
+                "Apple Music media-user-token must be declared secret"
+            );
+            assert!(
+                secrets.contains("appleDeveloperToken"),
+                "Apple Music developer token must be declared secret"
             );
         }
     }

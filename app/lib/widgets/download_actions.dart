@@ -2,10 +2,18 @@ import 'package:flutter/material.dart';
 
 import '../models.dart';
 import '../services/downloads_manager.dart';
+import '../services/provider_guard.dart';
 import '../services/song_cache.dart';
 
+String _onlineOnlyMessage = 'Online streaming only — downloads and offline '
+    'caching are not available for Apple Music tracks';
+
+bool _isOnlineOnlyTrack(DownloadEntry? entry, String source) =>
+    isOnlineOnlySource(source) || isOnlineOnlySource(entry?.track.source);
+
 /// Human-readable status for an offline download entry (or its absence).
-String downloadStatusLabel(DownloadEntry? entry) {
+String downloadStatusLabel(DownloadEntry? entry, {String source = ''}) {
+  if (_isOnlineOnlyTrack(entry, source)) return 'Online streaming only';
   if (entry == null) return 'Not downloaded';
   switch (entry.status) {
     case DownloadStatus.queued:
@@ -29,7 +37,8 @@ String downloadStatusLabel(DownloadEntry? entry) {
   }
 }
 
-IconData downloadActionIcon(DownloadEntry? entry) {
+IconData downloadActionIcon(DownloadEntry? entry, {String source = ''}) {
+  if (_isOnlineOnlyTrack(entry, source)) return Icons.cloud_outlined;
   if (entry == null) return Icons.download_rounded;
   switch (entry.status) {
     case DownloadStatus.queued:
@@ -44,7 +53,8 @@ IconData downloadActionIcon(DownloadEntry? entry) {
   }
 }
 
-String downloadActionLabel(DownloadEntry? entry) {
+String downloadActionLabel(DownloadEntry? entry, {String source = ''}) {
+  if (_isOnlineOnlyTrack(entry, source)) return 'Online streaming only';
   if (entry == null) return 'Download offline';
   switch (entry.status) {
     case DownloadStatus.queued:
@@ -66,6 +76,12 @@ Future<void> handleTrackDownloadAction(
   Track track,
 ) async {
   final messenger = ScaffoldMessenger.maybeOf(context);
+  if (isOnlineOnlySource(track.source)) {
+    messenger
+      ?..clearSnackBars()
+      ..showSnackBar(SnackBar(content: Text(_onlineOnlyMessage)));
+    return;
+  }
   if (track.id.startsWith('local:')) {
     messenger?.showSnackBar(
       const SnackBar(
@@ -107,13 +123,25 @@ Future<void> downloadTracksFromUi(
   String? label,
 }) async {
   final messenger = ScaffoldMessenger.maybeOf(context);
-  final list = tracks
+  final all = tracks
       .where((track) => track.id.isNotEmpty && !track.id.startsWith('local:'))
       .toList(growable: false);
+  final list = all
+      .where((track) => !isOnlineOnlySource(track.source))
+      .toList(growable: false);
   if (list.isEmpty) {
-    messenger?.showSnackBar(
-      const SnackBar(content: Text('No downloadable songs in this list')),
-    );
+    final hasOnlineOnly = all.any((t) => isOnlineOnlySource(t.source));
+    messenger
+      ?..clearSnackBars()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            hasOnlineOnly
+                ? _onlineOnlyMessage
+                : 'No downloadable songs in this list',
+          ),
+        ),
+      );
     return;
   }
   final added = await DownloadsManager.instance.downloadTracks(list);
@@ -136,7 +164,10 @@ class TrackOfflineBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (track.id.startsWith('local:')) return const SizedBox.shrink();
+    if (track.id.startsWith('local:') ||
+        isOnlineOnlySource(track.source)) {
+      return const SizedBox.shrink();
+    }
     return ListenableBuilder(
       listenable: DownloadsManager.instance,
       builder: (context, _) {

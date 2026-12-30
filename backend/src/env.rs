@@ -1,7 +1,10 @@
 use std::{
     fs,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, RwLock},
+    sync::{
+        Arc, Mutex, MutexGuard, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -225,14 +228,17 @@ fn extension_redirect_policy(
     permissions: crate::manifest::Permissions,
 ) -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() > MAX_REDIRECTS {
+        if attempt.previous().len() >= MAX_REDIRECTS {
             return attempt.error("too many redirects");
         }
         let scheme = attempt.url().scheme().to_string();
-        let host = attempt.url().host_str().unwrap_or("").to_lowercase();
         if !matches!(scheme.as_str(), "http" | "https") {
             return attempt.error(format!("redirect to unsupported URL scheme `{scheme}`"));
         }
+        if scheme == "http" && attempt.previous().iter().any(|u| u.scheme() == "https") {
+            return attempt.error("redirect downgrade from https to http refused");
+        }
+        let host = attempt.url().host_str().unwrap_or("").to_lowercase();
         if !permissions.allows_domain(&host) {
             return attempt.error(format!(
                 "redirect to disallowed domain `{host}` (network access denied)"
@@ -284,16 +290,27 @@ fn load_map(path: &Path) -> Map<String, Value> {
     }
 }
 
+static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 fn atomic_write(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let counter = ATOMIC_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!(
-        "{}.tmp",
-        path.extension().and_then(|e| e.to_str()).unwrap_or("json")
+        "{}.{}.{}.tmp",
+        path.extension().and_then(|e| e.to_str()).unwrap_or("json"),
+        std::process::id(),
+        counter
     ));
-    fs::write(&tmp, content)?;
-    fs::rename(&tmp, path)?;
+    if let Err(err) = fs::write(&tmp, content) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 

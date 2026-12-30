@@ -428,6 +428,11 @@ class AppBackSwipe with WidgetsBindingObserver {
 
   @override
   bool handleStartBackGesture(PredictiveBackEvent backEvent) {
+    final previous = _page;
+    if (previous != null) {
+      previous.handleCancelBackGesture();
+      _page = null;
+    }
     final page = _page = backEvent.isButtonEvent ? null : _target();
     page?.handleStartBackGesture(progress: _value(page, backEvent.progress));
     return page != null;
@@ -436,7 +441,8 @@ class AppBackSwipe with WidgetsBindingObserver {
   @override
   void handleUpdateBackGestureProgress(PredictiveBackEvent backEvent) {
     final page = _page;
-    page?.handleUpdateBackGestureProgress(
+    if (page == null || !page.isCurrent) return;
+    page.handleUpdateBackGestureProgress(
       progress: _value(page, backEvent.progress),
     );
   }
@@ -481,7 +487,6 @@ class _LeavingCard extends AnimatedWidget {
       translation: Offset(Curves.easeInCubic.transform(time) * direction, 0),
       child: Transform.scale(
         scale: 1 - (1 - CardBackPageTransitionsBuilder._cardScale) * drawnIn,
-        filterQuality: drawnIn > 0 ? FilterQuality.low : null,
         child: ClipRRect(
           clipBehavior: drawnIn > 0 ? Clip.antiAlias : Clip.none,
           borderRadius: BorderRadius.circular(

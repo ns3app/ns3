@@ -206,11 +206,15 @@ impl TagWriteRequest {
                 .strip_prefix("data:")
                 .and_then(|rest| rest.split_once(','))
                 .map(|(header, payload)| {
-                    let mime = header
-                        .strip_suffix(";base64")
-                        .unwrap_or(header)
-                        .trim()
-                        .to_string();
+                    let mime = if header.len() >= 7
+                        && header[header.len() - 7..].eq_ignore_ascii_case(";base64")
+                    {
+                        &header[..header.len() - 7]
+                    } else {
+                        header
+                    }
+                    .trim()
+                    .to_string();
                     (payload, Some(mime))
                 })
                 .unwrap_or((raw, None));
@@ -399,6 +403,9 @@ fn sniff_mime(bytes: &[u8]) -> Option<MimeType> {
     if bytes.starts_with(&[b'I', b'I', 0x2A, 0x00]) || bytes.starts_with(&[b'M', b'M', 0x00, 0x2A])
     {
         return Some(MimeType::Tiff);
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(MimeType::from_str("image/webp"));
     }
     None
 }
@@ -721,8 +728,11 @@ pub fn read_tags(path: &Path) -> Result<Value> {
 /// Write tags/cover/lyrics into the audio file at `path`, swapping atomically.
 pub fn write_tags(request: &TagWriteRequest) -> Result<Value> {
     let path = request.path.as_path();
-    let metadata = fs::metadata(path)
+    let metadata = fs::symlink_metadata(path)
         .map_err(|error| Ns3Error::new(format!("audio file unavailable: {error}")))?;
+    if metadata.file_type().is_symlink() {
+        return Err(Ns3Error::new("refusing to write tags through a symlink"));
+    }
     if !metadata.is_file() {
         return Err(Ns3Error::new("audio path is not a file"));
     }
@@ -808,7 +818,13 @@ fn write_tags_staged(request: &TagWriteRequest, path: &Path, tmp: &Path) -> Resu
     {
         return Err(Ns3Error::new("title verification failed after write"));
     }
-    if has_cover && !verify_tag.pictures().iter().any(is_cover_like) {
+    // MP4 `covr` atoms do not preserve picture type and read back as Other.
+    if has_cover
+        && !verify_tag.pictures().iter().any(|p| {
+            p.pic_type() == PictureType::CoverFront
+                || (tag_type == TagType::Mp4Ilst && is_cover_like(p))
+        })
+    {
         return Err(Ns3Error::new("cover verification failed after write"));
     }
 

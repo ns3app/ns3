@@ -203,11 +203,17 @@
         bytes.push(0xc0 | (code >> 6), 0x80 | (code & 63));
       } else if (code < 0xd800 || code >= 0xe000) {
         bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 63), 0x80 | (code & 63));
+      } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+        var next = value.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i++;
+          var cp = 0x10000 + (((code & 0x3ff) << 10) | (next & 0x3ff));
+          bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+        } else {
+          bytes.push(0xef, 0xbf, 0xbd);
+        }
       } else {
-        i++;
-        var next = value.charCodeAt(i);
-        var cp = 0x10000 + (((code & 0x3ff) << 10) | (next & 0x3ff));
-        bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+        bytes.push(0xef, 0xbf, 0xbd);
       }
     }
     return bytes;

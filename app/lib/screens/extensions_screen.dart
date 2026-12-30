@@ -65,12 +65,11 @@ Future<bool?> showUninstallExtensionDialog(
           children: [
             Text(
               isBundled
-                  ? 'This extension is bundled with the app. It will be '
-                      're-installed from the app assets the next time ns3 '
-                      'starts.'
-                  : 'The installed package will be removed. Its provider '
-                      'methods, settings and registry association will stop '
-                      'working until it is installed again.',
+                  ? 'This extension will be removed. You can reinstall it '
+                      'anytime from the official extension registry.'
+                  : 'The installed package will be removed and will not be '
+                      'auto-installed again until you install it manually from '
+                      'the registry.',
             ),
             const SizedBox(height: 8),
             CheckboxListTile(
@@ -124,13 +123,20 @@ class _ExtensionsScreenState extends State<ExtensionsScreen> {
   @override
   void initState() {
     super.initState();
+    _registryUrlController.text = kDefaultExtensionRegistryUrl;
+    widget.backend.revision.addListener(_onExtensionsChanged);
     _loadCachedRegistry();
   }
 
   @override
   void dispose() {
+    widget.backend.revision.removeListener(_onExtensionsChanged);
     _registryUrlController.dispose();
     super.dispose();
+  }
+
+  void _onExtensionsChanged() {
+    if (mounted) setState(() {});
   }
 
   void _toast(String message) {
@@ -150,16 +156,21 @@ class _ExtensionsScreenState extends State<ExtensionsScreen> {
     widget.onChanged?.call();
   }
 
+  int _registrySeq = 0;
+
   Future<void> _loadCachedRegistry() async {
+    final seq = ++_registrySeq;
     try {
       final cached = await widget.backend.loadCachedRegistry();
-      if (!mounted) return;
+      if (!mounted || seq != _registrySeq) return;
       setState(() {
         if (cached != null) {
           _registry = cached;
-          if (_registryUrlController.text.trim().isEmpty) {
+          if (cached.url.isNotEmpty) {
             _registryUrlController.text = cached.url;
           }
+        } else if (_registryUrlController.text.trim().isEmpty) {
+          _registryUrlController.text = kDefaultExtensionRegistryUrl;
         }
       });
     } catch (error, stack) {
@@ -169,7 +180,7 @@ class _ExtensionsScreenState extends State<ExtensionsScreen> {
         error,
         stack,
       );
-      if (!mounted) return;
+      if (!mounted || seq != _registrySeq) return;
       setState(() => _registryError = _cleanError(error));
     }
   }
@@ -181,13 +192,14 @@ class _ExtensionsScreenState extends State<ExtensionsScreen> {
       return;
     }
     if (_registryBusy) return;
+    final seq = ++_registrySeq;
     setState(() {
       _registryBusy = true;
       _registryError = null;
     });
     try {
       final result = await widget.backend.refreshRegistry(url);
-      if (!mounted) return;
+      if (!mounted || seq != _registrySeq) return;
       setState(() {
         _registry = result;
         _registryUrlController.text = result.url;
@@ -459,7 +471,7 @@ class _ExtensionsScreenState extends State<ExtensionsScreen> {
           if (startupErrors.isNotEmpty) ...[
             const SizedBox(height: 12),
             _ErrorPanel(
-              title: 'Bundled extension startup errors',
+              title: 'Extension startup errors',
               lines: startupErrors.entries
                   .map((entry) => '${entry.key}: ${entry.value}')
                   .toList(growable: false),
@@ -472,8 +484,8 @@ class _ExtensionsScreenState extends State<ExtensionsScreen> {
           if (extensions.isEmpty)
             _EmptyCard(
               text: startupErrors.isEmpty
-                  ? 'No extensions are installed yet. Install a .ns3ext package '
-                      'or refresh a registry below.'
+                  ? 'No extensions are installed yet. Refresh the official '
+                      'registry below to download and install extensions.'
                   : 'No installed extensions are available. Check the startup '
                       'errors above and reinstall a package.',
             )
@@ -698,10 +710,11 @@ class _ExtensionsScreenState extends State<ExtensionsScreen> {
             ? scheme.primary
             : scheme.error;
 
-    return Material(
-      color: scheme.surfaceContainer,
-      borderRadius: BorderRadius.circular(24),
-      clipBehavior: Clip.antiAlias,
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainer,
+        borderRadius: BorderRadius.circular(24),
+      ),
       child: Padding(
         padding: const EdgeInsets.fromLTRB(16, 14, 12, 10),
         child: Column(
@@ -870,10 +883,22 @@ class _ExtensionsScreenState extends State<ExtensionsScreen> {
               keyboardType: TextInputType.url,
               textInputAction: TextInputAction.go,
               onSubmitted: (_) => _refreshRegistry(),
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
                 labelText: 'Registry index URL',
-                hintText: 'https://example.com/registry.json',
-                prefixIcon: Icon(Icons.link_rounded),
+                hintText: kDefaultExtensionRegistryUrl,
+                prefixIcon: const Icon(Icons.link_rounded),
+                suffixIcon: _registryUrlController.text.trim() ==
+                        kDefaultExtensionRegistryUrl
+                    ? null
+                    : IconButton(
+                        tooltip: 'Use official registry',
+                        icon: const Icon(Icons.restore_rounded),
+                        onPressed: () {
+                          _registryUrlController.text =
+                              kDefaultExtensionRegistryUrl;
+                          setState(() {});
+                        },
+                      ),
                 helperText: 'HTTPS only (plain HTTP is allowed for localhost)',
               ),
             ),

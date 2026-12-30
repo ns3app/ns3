@@ -105,9 +105,19 @@ class RoundedSearchField extends StatelessWidget {
   }
 }
 
+bool _isAmoledScheme(ColorScheme scheme) =>
+    scheme.brightness == Brightness.dark &&
+    scheme.surface.toARGB32() == 0xFF000000;
+
 /// Neutral tonal card fill matching the connected Settings hub design.
 Color connectedSurfaceColor(BuildContext context) {
   final scheme = Theme.of(context).colorScheme;
+  // On AMOLED pure black, alpha-blending 8% white over #000000 yields #141414,
+  // which sits inside the OLED black-smearing zone where scrolling card bars
+  // and bright text appear to separate. Use a faster dark charcoal fill instead.
+  if (_isAmoledScheme(scheme)) {
+    return const Color(0xFF1F1F23);
+  }
   final overlay = scheme.brightness == Brightness.dark
       ? Colors.white.withValues(alpha: 0.08)
       : Colors.black.withValues(alpha: 0.04);
@@ -127,6 +137,10 @@ BorderRadius connectedRowRadius({required bool first, required bool last}) {
 
 /// Connected surface group where every row sits on its own rounded card
 /// separated by a `2dp` gap (outer radius `20dp`, inner radius `4dp`).
+///
+/// Uses plain [DecoratedBox] surfaces instead of clipped `Material` shapes so
+/// each card background and its text/icons always paint together in one pass
+/// without extra `PhysicalShape` / `ClipPath` layers during scrolling.
 class ConnectedSettingsGroup extends StatelessWidget {
   final List<Widget> children;
 
@@ -134,18 +148,18 @@ class ConnectedSettingsGroup extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     final bg = connectedSurfaceColor(context);
     final last = children.length - 1;
-    return Column(
+    final column = Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         for (var i = 0; i < children.length; i++) ...[
           if (i > 0) const SizedBox(height: 2),
-          Material(
-            color: bg,
-            clipBehavior: Clip.antiAlias,
-            shape: RoundedRectangleBorder(
+          DecoratedBox(
+            decoration: BoxDecoration(
+              color: bg,
               borderRadius: connectedRowRadius(
                 first: i == 0,
                 last: i == last,
@@ -156,6 +170,18 @@ class ConnectedSettingsGroup extends StatelessWidget {
         ],
       ],
     );
+    // Keep the 2dp inner gaps slightly lit on AMOLED pure black so stacked
+    // cards do not trigger #000000 <-> dark-gray OLED black smearing on scroll.
+    if (_isAmoledScheme(scheme) && children.length > 1) {
+      return DecoratedBox(
+        decoration: BoxDecoration(
+          color: const Color(0xFF0F0F12),
+          borderRadius: BorderRadius.circular(20),
+        ),
+        child: column,
+      );
+    }
+    return column;
   }
 }
 
@@ -198,61 +224,68 @@ class ConnectedSettingsTile extends StatelessWidget {
               )
             : null);
 
-    return InkWell(
-      onTap: onTap,
-      splashFactory: NoSplash.splashFactory,
-      child: Padding(
-        padding: padding,
-        child: Row(
-          children: [
-            if (leading != null) ...[
-              leading!,
-              const SizedBox(width: 16),
-            ] else if (icon != null) ...[
-              Icon(
-                icon,
-                size: 24,
-                color: iconColor ?? scheme.onSurfaceVariant,
-              ),
-              const SizedBox(width: 16),
-            ],
-            Expanded(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    title,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: titleStyle ??
-                        theme.textTheme.bodyLarge?.copyWith(
-                          fontSize: 16.5,
-                          fontWeight: FontWeight.w500,
-                          color: scheme.onSurface,
-                        ),
+    return Semantics(
+      button: onTap != null,
+      enabled: onTap != null,
+      child: MouseRegion(
+        cursor: onTap != null ? SystemMouseCursors.click : MouseCursor.defer,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onTap,
+          child: Padding(
+            padding: padding,
+            child: Row(
+              children: [
+                if (leading != null) ...[
+                  leading!,
+                  const SizedBox(width: 16),
+                ] else if (icon != null) ...[
+                  Icon(
+                    icon,
+                    size: 24,
+                    color: iconColor ?? scheme.onSurfaceVariant,
                   ),
-                  if (subtitle != null && subtitle!.isNotEmpty) ...[
-                    const SizedBox(height: 2),
-                    Text(
-                      subtitle!,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodyMedium?.copyWith(
-                        fontSize: 13.5,
-                        color: scheme.onSurfaceVariant,
-                        height: 1.28,
-                      ),
-                    ),
-                  ],
+                  const SizedBox(width: 16),
                 ],
-              ),
+                Expanded(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: titleStyle ??
+                            theme.textTheme.bodyLarge?.copyWith(
+                              fontSize: 16.5,
+                              fontWeight: FontWeight.w500,
+                              color: scheme.onSurface,
+                            ),
+                      ),
+                      if (subtitle != null && subtitle!.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          subtitle!,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            fontSize: 13.5,
+                            color: scheme.onSurfaceVariant,
+                            height: 1.28,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                if (endWidget != null) ...[
+                  const SizedBox(width: 12),
+                  endWidget,
+                ],
+              ],
             ),
-            if (endWidget != null) ...[
-              const SizedBox(width: 12),
-              endWidget,
-            ],
-          ],
+          ),
         ),
       ),
     );
@@ -271,7 +304,7 @@ class GroupedCard extends StatelessWidget {
     return Material(
       color: scheme.surfaceContainer,
       borderRadius: BorderRadius.circular(28),
-      clipBehavior: Clip.antiAlias,
+      clipBehavior: Clip.none,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -342,57 +375,67 @@ class GroupedSettingsTile extends StatelessWidget {
 
     return Opacity(
       opacity: enabled || trailing != null ? 1.0 : 0.48,
-      child: InkWell(
-        onTap: onTap,
-        splashFactory: NoSplash.splashFactory,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 54),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
-            child: Row(
-              children: [
-                if (icon != null) ...[
-                  Icon(
-                    icon,
-                    size: 23,
-                    color: iconColor ?? scheme.onSurfaceVariant,
-                  ),
-                  const SizedBox(width: 14),
-                ],
-                Expanded(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodyLarge?.copyWith(
-                          color: titleColor ?? scheme.onSurface,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                      if (subtitle != null && subtitle!.isNotEmpty) ...[
-                        const SizedBox(height: 2),
-                        Text(
-                          subtitle!,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: scheme.onSurfaceVariant,
-                            height: 1.25,
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
+      child: Semantics(
+        button: enabled,
+        enabled: enabled,
+        child: MouseRegion(
+          cursor: enabled ? SystemMouseCursors.click : MouseCursor.defer,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: onTap,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 54),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 18,
+                  vertical: 12,
                 ),
-                if (endWidget != null) ...[
-                  const SizedBox(width: 10),
-                  endWidget,
-                ],
-              ],
+                child: Row(
+                  children: [
+                    if (icon != null) ...[
+                      Icon(
+                        icon,
+                        size: 23,
+                        color: iconColor ?? scheme.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: 14),
+                    ],
+                    Expanded(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodyLarge?.copyWith(
+                              color: titleColor ?? scheme.onSurface,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                          if (subtitle != null && subtitle!.isNotEmpty) ...[
+                            const SizedBox(height: 2),
+                            Text(
+                              subtitle!,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: scheme.onSurfaceVariant,
+                                height: 1.25,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    if (endWidget != null) ...[
+                      const SizedBox(width: 10),
+                      endWidget,
+                    ],
+                  ],
+                ),
+              ),
             ),
           ),
         ),
@@ -423,38 +466,46 @@ class TonalFilterPill extends StatelessWidget {
     final unselectedFill = scheme.onSurface.withValues(
       alpha: dark ? 0.08 : 0.055,
     );
-    return Material(
-      color: selected
-          ? scheme.primary.withValues(alpha: dark ? 0.18 : 0.14)
-          : unselectedFill,
-      borderRadius: BorderRadius.circular(24),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        splashFactory: NoSplash.splashFactory,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 9),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (icon != null) ...[
-                Icon(
-                  icon,
-                  size: 16,
-                  color: selected ? scheme.primary : scheme.onSurfaceVariant,
-                ),
-                const SizedBox(width: 6),
-              ],
-              Text(
-                label,
-                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                      color: selected ? scheme.primary : scheme.onSurface,
-                      fontWeight:
-                          selected ? FontWeight.w600 : FontWeight.w500,
-                      fontSize: 13.5,
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: selected
+            ? scheme.primary.withValues(alpha: dark ? 0.18 : 0.14)
+            : unselectedFill,
+        borderRadius: BorderRadius.circular(24),
+      ),
+      child: Semantics(
+        button: true,
+        selected: selected,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 9),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (icon != null) ...[
+                    Icon(
+                      icon,
+                      size: 16,
+                      color: selected ? scheme.primary : scheme.onSurfaceVariant,
                     ),
+                    const SizedBox(width: 6),
+                  ],
+                  Text(
+                    label,
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                          color: selected ? scheme.primary : scheme.onSurface,
+                          fontWeight:
+                              selected ? FontWeight.w600 : FontWeight.w500,
+                          fontSize: 13.5,
+                        ),
+                  ),
+                ],
               ),
-            ],
+            ),
           ),
         ),
       ),
@@ -504,7 +555,10 @@ class _SubPageScaffoldState extends State<SubPageScaffold>
                 16,
                 MediaQuery.paddingOf(context).bottom + 36,
               ),
-              sliver: SliverList.list(children: widget.children),
+              sliver: SliverList.list(
+                addRepaintBoundaries: false,
+                children: widget.children,
+              ),
             ),
           ],
         ),
@@ -518,6 +572,7 @@ class _SubPageScaffoldState extends State<SubPageScaffold>
           children: [
             Positioned.fill(
               child: ListView(
+                addRepaintBoundaries: false,
                 physics: const AlwaysScrollableScrollPhysics(
                   parent: BouncingScrollPhysics(),
                 ),

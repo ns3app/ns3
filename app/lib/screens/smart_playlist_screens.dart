@@ -892,6 +892,8 @@ class _SmartPlaylistEditorScreenState extends State<SmartPlaylistEditorScreen> {
   late final TextEditingController _nameController;
   late final TextEditingController _limitController;
   late List<SmartPlaylistRule> _rules;
+  late List<int> _ruleIds;
+  int _nextRuleId = 0;
   late bool _matchAll;
   late String _sortBy;
   late bool _descending;
@@ -913,6 +915,7 @@ class _SmartPlaylistEditorScreenState extends State<SmartPlaylistEditorScreen> {
           template?.rules ??
           const [SmartPlaylistRule(field: 'artist', operator: 'contains')],
     );
+    _ruleIds = List<int>.generate(_rules.length, (_) => _nextRuleId++);
     _matchAll = existing?.matchAll ?? template?.matchAll ?? true;
     _sortBy = existing?.sortBy ?? template?.sortBy ?? 'title';
     _descending = existing?.descending ?? template?.descending ?? false;
@@ -929,11 +932,15 @@ class _SmartPlaylistEditorScreenState extends State<SmartPlaylistEditorScreen> {
   void _addRule() {
     setState(() {
       _rules.add(const SmartPlaylistRule(field: 'genre', operator: 'contains'));
+      _ruleIds.add(_nextRuleId++);
     });
   }
 
   void _removeRule(int index) {
-    setState(() => _rules.removeAt(index));
+    setState(() {
+      _rules.removeAt(index);
+      _ruleIds.removeAt(index);
+    });
   }
 
   void _updateRule(int index, SmartPlaylistRule rule) {
@@ -956,7 +963,10 @@ class _SmartPlaylistEditorScreenState extends State<SmartPlaylistEditorScreen> {
     final String value;
     if (spec.kind == 'bool') {
       value = rule.value.isEmpty ? 'true' : rule.value;
-    } else if (operator == 'never' || operator == 'played') {
+    } else if (operator == 'never' ||
+        operator == 'played' ||
+        operator == 'is_empty' ||
+        operator == 'is_not_empty') {
       value = '';
     } else {
       value = rule.value;
@@ -1001,6 +1011,12 @@ class _SmartPlaylistEditorScreenState extends State<SmartPlaylistEditorScreen> {
         await store.updateSmartPlaylist(saved);
       }
       if (mounted) Navigator.of(context).pop(saved);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not save smart playlist: $error')),
+        );
+      }
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -1200,7 +1216,7 @@ class _SmartPlaylistEditorScreenState extends State<SmartPlaylistEditorScreen> {
                             ),
                           )
                         : TextFormField(
-                            key: ValueKey('rule-$index-${spec.field}-$op'),
+                            key: ValueKey('rule-${_ruleIds[index]}-${spec.field}-$op'),
                             initialValue: rule.value,
                             keyboardType:
                                 spec.kind == 'number' || spec.kind == 'days'

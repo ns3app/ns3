@@ -12,6 +12,7 @@ import 'app_log.dart';
 import 'download_enrichment.dart';
 import 'library_store.dart';
 import 'metadata_service.dart';
+import 'provider_guard.dart';
 import 'song_cache.dart';
 
 /// Lifecycle of an offline download entry.
@@ -466,8 +467,12 @@ class DownloadsManager extends ChangeNotifier {
         final trimmed = raw.trim();
         if (trimmed.isEmpty) continue;
         if (trimmed.startsWith('#')) {
-          final match = uriAttr.firstMatch(trimmed);
-          if (match != null) refs.add(match.group(1)!);
+          if (trimmed.startsWith('#EXT-X-KEY:') ||
+              trimmed.startsWith('#EXT-X-MAP:') ||
+              trimmed.startsWith('#EXT-X-SESSION-KEY:')) {
+            final match = uriAttr.firstMatch(trimmed);
+            if (match != null) refs.add(match.group(1)!);
+          }
         } else {
           refs.add(trimmed);
         }
@@ -535,6 +540,7 @@ class DownloadsManager extends ChangeNotifier {
   DownloadEntry? entryForKey(String key) => _entries[key];
 
   bool isDownloadedSync(String trackId, {String source = ''}) =>
+      !isOnlineOnlySource(source) &&
       _entries[keyFor(trackId, source: source)]?.status ==
       DownloadStatus.completed;
 
@@ -579,12 +585,14 @@ class DownloadsManager extends ChangeNotifier {
     String trackId, {
     String source = '',
   }) async {
+    if (isOnlineOnlySource(source)) return null;
     await init();
     final key = keyFor(trackId, source: source);
     final entry = _entries[key];
     if (entry == null || entry.status != DownloadStatus.completed) {
       return null;
     }
+    if (isOnlineOnlySource(entry.track.source)) return null;
     final file = await _fileForEntry(entry);
     final missing =
         file == null || !await file.exists() || await file.length() == 0;
@@ -616,7 +624,11 @@ class DownloadsManager extends ChangeNotifier {
   }
 
   bool _enqueueOne(Track track, String? quality) {
-    if (track.id.isEmpty || track.id.startsWith('local:')) return false;
+    if (track.id.isEmpty ||
+        track.id.startsWith('local:') ||
+        isOnlineOnlySource(track.source)) {
+      return false;
+    }
     final key = keyFor(track.id, source: track.source);
     final existing = _entries[key];
     final now = _now().millisecondsSinceEpoch;
@@ -663,6 +675,7 @@ class DownloadsManager extends ChangeNotifier {
 
   /// Queue [track] for offline download. Returns true when newly queued.
   Future<bool> downloadTrack(Track track, {String? quality}) async {
+    if (isOnlineOnlySource(track.source)) return false;
     await init();
     final added = _enqueueOne(track, quality);
     if (!added) return false;
@@ -677,10 +690,13 @@ class DownloadsManager extends ChangeNotifier {
     Iterable<Track> tracks, {
     String? quality,
   }) async {
+    final candidates =
+        tracks.where((t) => !isOnlineOnlySource(t.source)).toList();
+    if (candidates.isEmpty) return 0;
     await init();
     var added = 0;
     final seen = <String>{};
-    for (final track in tracks) {
+    for (final track in candidates) {
       final key = keyFor(track.id, source: track.source);
       if (!seen.add(key)) continue;
       if (_enqueueOne(track, quality)) added++;
@@ -818,35 +834,43 @@ class DownloadsManager extends ChangeNotifier {
     } catch (_) {}
   }
 
+  bool _clearing = false;
+
   /// Cancel active/queued work and delete every offline file.
   Future<void> clearAll() async {
     await init();
-    _pending.clear();
-    _entries.clear();
-    if (!_disposed) notifyListeners();
-    final active = _active.values.toList(growable: false);
-    for (final run in active) {
-      run.token.cancel();
-    }
-    for (final run in active) {
-      try {
-        await run.finished.future.timeout(const Duration(seconds: 5));
-      } catch (_) {}
-    }
+    _clearing = true;
     try {
-      final base = await _baseDir();
-      final root = Directory('$base${Platform.pathSeparator}downloads');
-      if (await root.exists()) await root.delete(recursive: true);
-      await root.create(recursive: true);
-    } catch (error) {
-      AppLog.instance.warn('downloads', 'failed to clear downloads: $error');
+      _pending.clear();
+      _entries.clear();
+      if (!_disposed) notifyListeners();
+      final active = _active.values.toList(growable: false);
+      for (final run in active) {
+        run.token.cancel();
+      }
+      for (final run in active) {
+        try {
+          await run.finished.future.timeout(const Duration(seconds: 5));
+        } catch (_) {}
+      }
+      try {
+        final base = await _baseDir();
+        final root = Directory('$base${Platform.pathSeparator}downloads');
+        if (await root.exists()) await root.delete(recursive: true);
+        await root.create(recursive: true);
+      } catch (error) {
+        AppLog.instance.warn('downloads', 'failed to clear downloads: $error');
+      }
+      await _save();
+    } finally {
+      _clearing = false;
+      if (!_disposed) notifyListeners();
+      _pump();
     }
-    await _save();
-    if (!_disposed) notifyListeners();
   }
 
   void _pump() {
-    if (_disposed) return;
+    if (_disposed || _clearing) return;
     if (_resolverOverride == null && _backend == null) return;
     var changed = false;
     final deferred = <String>[];
@@ -919,6 +943,11 @@ class DownloadsManager extends ChangeNotifier {
       '$rootPath${Platform.pathSeparator}${entry.dirName}',
     );
     try {
+      if (isOnlineOnlySource(entry.track.source)) {
+        throw Exception(
+          'Apple Music is online streaming only and cannot be downloaded',
+        );
+      }
       final resolver = _resolver;
       if (resolver == null) throw StateError('Downloads are not attached');
       final quality = entry.quality.isNotEmpty
@@ -1179,6 +1208,16 @@ class DownloadsManager extends ChangeNotifier {
         _entries.putIfAbsent(entry.key, () => entry.value);
       }
     } else {
+      _pending.clear();
+      final active = _active.values.toList(growable: false);
+      for (final run in active) {
+        run.token.cancel();
+      }
+      for (final run in active) {
+        try {
+          await run.finished.future.timeout(const Duration(seconds: 5));
+        } catch (_) {}
+      }
       _entries
         ..clear()
         ..addAll(incoming);
@@ -1237,6 +1276,7 @@ class DownloadsManager extends ChangeNotifier {
     _DownloadToken token, {
     Duration connectTimeout = const Duration(seconds: 20),
     Duration responseTimeout = const Duration(seconds: 30),
+    void Function(Uri finalUri)? onResolvedUri,
   }) async {
     var current = uri;
     var sameOrigin = true;
@@ -1266,7 +1306,10 @@ class DownloadsManager extends ChangeNotifier {
           status == 303 ||
           status == 307 ||
           status == 308;
-      if (!isRedirect) return response;
+      if (!isRedirect) {
+        onResolvedUri?.call(current);
+        return response;
+      }
       final location = response.headers.value(HttpHeaders.locationHeader);
       await response.drain<void>().catchError((_) {});
       if (location == null || location.isEmpty) {
@@ -1358,7 +1401,10 @@ class DownloadsManager extends ChangeNotifier {
     try {
       token.check();
       var resolvedUri = playlistUri;
-      var playlistText = await _fetchText(client, resolvedUri, headers, token);
+      final firstFetch =
+          await _fetchText(client, resolvedUri, headers, token);
+      resolvedUri = firstFetch.finalUri;
+      var playlistText = firstFetch.body;
       if (_isMasterPlaylist(playlistText)) {
         final variant = _pickVariant(playlistText, resolvedUri);
         if (variant == null) {
@@ -1366,7 +1412,10 @@ class DownloadsManager extends ChangeNotifier {
         }
         resolvedUri = variant;
         token.check();
-        playlistText = await _fetchText(client, resolvedUri, headers, token);
+        final nextFetch =
+            await _fetchText(client, resolvedUri, headers, token);
+        resolvedUri = nextFetch.finalUri;
+        playlistText = nextFetch.body;
         if (_isMasterPlaylist(playlistText)) {
           throw Exception('Nested HLS master playlists are not supported');
         }
@@ -1563,7 +1612,7 @@ class DownloadsManager extends ChangeNotifier {
     return fallback;
   }
 
-  Future<String> _fetchText(
+  Future<({String body, Uri finalUri})> _fetchText(
     HttpClient client,
     Uri uri,
     Map<String, String> headers,
@@ -1571,22 +1620,25 @@ class DownloadsManager extends ChangeNotifier {
   ) async {
     token.check();
     _checkHttpUri(uri);
+    var resolved = uri;
     final response = await _openGet(
       client,
       uri,
       headers,
       token,
       responseTimeout: const Duration(seconds: 25),
+      onResolvedUri: (finalUri) => resolved = finalUri,
     );
     token.check();
     if (response.statusCode < 200 || response.statusCode >= 300) {
       await response.drain<void>().catchError((_) {});
       throw Exception('HTTP ${response.statusCode} while fetching playlist');
     }
-    return response
-        .transform(utf8.decoder)
+    final body = await response
+        .transform(const Utf8Decoder(allowMalformed: true))
         .join()
         .timeout(const Duration(seconds: 45));
+    return (body: body, finalUri: resolved);
   }
 
   Future<int> _downloadUrlToFile(

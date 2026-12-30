@@ -62,6 +62,150 @@ String? _localCoverPath(String url) {
   return null;
 }
 
+/// Smooth border-radius + instant preview flight shuttle for album/playlist
+/// artwork Hero transitions (both push and predictive-back pop).
+Widget collectionCoverFlightShuttle({
+  required BuildContext flightContext,
+  required Animation<double> animation,
+  required HeroFlightDirection flightDirection,
+  required BuildContext fromHeroContext,
+  required BuildContext toHeroContext,
+  required double cardRadius,
+  required double headerRadius,
+}) {
+  final push = flightDirection == HeroFlightDirection.push;
+  final cardChild =
+      ((push ? fromHeroContext : toHeroContext).widget as Hero).child;
+  final headerChild =
+      ((push ? toHeroContext : fromHeroContext).widget as Hero).child;
+  final radiusAnim = BorderRadiusTween(
+    begin: BorderRadius.circular(cardRadius),
+    end: BorderRadius.circular(headerRadius),
+  ).chain(CurveTween(curve: Curves.easeInOutCubic));
+  final content = push
+      ? Stack(
+          fit: StackFit.expand,
+          children: [
+            cardChild,
+            AnimatedBuilder(
+              animation: animation,
+              child: headerChild,
+              builder: (context, child) => Opacity(
+                opacity: const Interval(
+                  0.15,
+                  0.75,
+                  curve: Curves.easeOut,
+                ).transform(animation.value),
+                child: child,
+              ),
+            ),
+          ],
+        )
+      : headerChild;
+  return AnimatedBuilder(
+    animation: animation,
+    child: content,
+    builder: (context, child) => ClipRRect(
+      borderRadius: radiusAnim.evaluate(animation) ?? BorderRadius.zero,
+      clipBehavior: Clip.antiAlias,
+      child: child,
+    ),
+  );
+}
+
+/// Cover artwork wrapped for seamless Hero flight across push and predictive
+/// back swipes: rounding and drop shadow stay outside the [Hero] so corners
+/// interpolate cleanly with zero double-clipping or shadow ghosting.
+class HeroCoverArt extends StatelessWidget {
+  final String? heroTag;
+  final double heroCardRadius;
+  final double heroHeaderRadius;
+  final bool isHeader;
+  final String url;
+  final double size;
+  final IconData fallback;
+  final double radius;
+  final bool elevated;
+
+  const HeroCoverArt({
+    super.key,
+    required this.url,
+    this.heroTag,
+    this.heroCardRadius = 12,
+    this.heroHeaderRadius = 28,
+    this.isHeader = false,
+    this.size = 48,
+    this.fallback = Icons.music_note_rounded,
+    this.radius = 8,
+    this.elevated = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final tag = heroTag;
+    if (tag == null || tag.isEmpty) {
+      return CoverArt(
+        url: url,
+        size: size,
+        fallback: fallback,
+        radius: radius,
+        elevated: elevated,
+      );
+    }
+
+    final hero = Hero(
+      tag: tag,
+      // Predictive back on Android shrinks and slides the leaving route as a
+      // rounded card; running a separate unscaled Overlay Hero flight during
+      // that gesture causes the artwork to poke out or duplicate. Tap pushes
+      // and back-button pops still run the full Hero flight cleanly.
+      transitionOnUserGestures: false,
+      flightShuttleBuilder: isHeader
+          ? (flightContext, animation, direction, fromCtx, toCtx) =>
+              collectionCoverFlightShuttle(
+                flightContext: flightContext,
+                animation: animation,
+                flightDirection: direction,
+                fromHeroContext: fromCtx,
+                toHeroContext: toCtx,
+                cardRadius: heroCardRadius,
+                headerRadius: heroHeaderRadius,
+              )
+          : null,
+      child: SizedBox.square(
+        dimension: size,
+        child: CoverArt(
+          url: url,
+          size: size,
+          fallback: fallback,
+          radius: 0,
+        ),
+      ),
+    );
+
+    final clipped = ClipRRect(
+      borderRadius: BorderRadius.circular(radius),
+      clipBehavior: Clip.antiAlias,
+      child: hero,
+    );
+
+    if (!elevated) return clipped;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(radius),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.24),
+            blurRadius: 16,
+            offset: const Offset(0, 7),
+          ),
+        ],
+      ),
+      child: clipped,
+    );
+  }
+}
+
 /// Network cover image with a graceful placeholder and fast cached decoding.
 class CoverArt extends StatelessWidget {
   final String url;
@@ -192,6 +336,12 @@ class _ArtworkViewState extends State<ArtworkView> {
         if (side <= 0) return const SizedBox.shrink();
         final fullUrl = originalArtworkUrl(widget.url);
         final thumbUrl = thumbnailArtworkUrl(widget.url);
+        final localPath = _localCoverPath(widget.url);
+        final placeholderIcon = Icon(
+          Icons.music_note_rounded,
+          size: side * 0.3,
+          color: scheme.onSurfaceVariant,
+        );
 
         return Center(
           child: AnimatedSwitcher(
@@ -222,48 +372,51 @@ class _ArtworkViewState extends State<ArtworkView> {
                 ],
               ),
               child: widget.url.isEmpty
-                  ? Icon(
-                      Icons.music_note_rounded,
-                      size: side * 0.3,
-                      color: scheme.onSurfaceVariant,
-                    )
-                  : Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        // Fast thumbnail preview (already cached from list row).
-                        Image.network(
-                          thumbUrl,
-                          fit: BoxFit.cover,
-                          cacheWidth: 240,
-                          cacheHeight: 240,
-                          gaplessPlayback: true,
-                          errorBuilder: (_, __, ___) => Center(
-                            child: Icon(
-                              Icons.music_note_rounded,
-                              size: side * 0.3,
-                              color: scheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ),
-                        // Crisp 1080p image fades in smoothly over the thumbnail.
-                        Image.network(
-                          fullUrl,
+                  ? placeholderIcon
+                  : localPath != null
+                      ? Image.file(
+                          File(localPath),
                           fit: BoxFit.cover,
                           cacheWidth: 1080,
                           gaplessPlayback: true,
-                          errorBuilder: (_, __, ___) => const SizedBox.shrink(),
-                          frameBuilder: (context, child, frame, wasSync) {
-                            if (wasSync) return child;
-                            return AnimatedOpacity(
-                              opacity: frame == null ? 0 : 1,
-                              duration: const Duration(milliseconds: 220),
-                              curve: Curves.easeOut,
-                              child: child,
-                            );
-                          },
+                          errorBuilder: (_, __, ___) => Center(
+                            child: placeholderIcon,
+                          ),
+                        )
+                      : Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            // Fast thumbnail preview (already cached from list row).
+                            Image.network(
+                              thumbUrl,
+                              fit: BoxFit.cover,
+                              cacheWidth: 240,
+                              cacheHeight: 240,
+                              gaplessPlayback: true,
+                              errorBuilder: (_, __, ___) => Center(
+                                child: placeholderIcon,
+                              ),
+                            ),
+                            // Crisp 1080p image fades in smoothly over the thumbnail.
+                            Image.network(
+                              fullUrl,
+                              fit: BoxFit.cover,
+                              cacheWidth: 1080,
+                              gaplessPlayback: true,
+                              errorBuilder: (_, __, ___) =>
+                                  const SizedBox.shrink(),
+                              frameBuilder: (context, child, frame, wasSync) {
+                                if (wasSync) return child;
+                                return AnimatedOpacity(
+                                  opacity: frame == null ? 0 : 1,
+                                  duration: const Duration(milliseconds: 220),
+                                  curve: Curves.easeOut,
+                                  child: child,
+                                );
+                              },
+                            ),
+                          ],
                         ),
-                      ],
-                    ),
             ),
           ),
         );
@@ -296,6 +449,7 @@ class ArtworkBackdrop extends StatelessWidget {
       ),
     );
 
+    final localPath = _localCoverPath(url);
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -314,16 +468,27 @@ class ArtworkBackdrop extends StatelessWidget {
                   sigmaY: blur,
                   tileMode: ui.TileMode.clamp,
                 ),
-                child: Image.network(
-                  thumbnailArtworkUrl(url),
-                  fit: BoxFit.cover,
-                  width: double.infinity,
-                  height: double.infinity,
-                  cacheWidth: 160,
-                  cacheHeight: 160,
-                  gaplessPlayback: true,
-                  errorBuilder: (_, __, ___) => const SizedBox.shrink(),
-                ),
+                child: localPath != null
+                    ? Image.file(
+                        File(localPath),
+                        fit: BoxFit.cover,
+                        width: double.infinity,
+                        height: double.infinity,
+                        cacheWidth: 160,
+                        cacheHeight: 160,
+                        gaplessPlayback: true,
+                        errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                      )
+                    : Image.network(
+                        thumbnailArtworkUrl(url),
+                        fit: BoxFit.cover,
+                        width: double.infinity,
+                        height: double.infinity,
+                        cacheWidth: 160,
+                        cacheHeight: 160,
+                        gaplessPlayback: true,
+                        errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                      ),
               ),
             ),
           ),

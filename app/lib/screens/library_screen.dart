@@ -16,9 +16,6 @@ import '../widgets/playing_bars.dart';
 import '../widgets/track_menu.dart';
 import 'downloads_screen.dart';
 import 'library_detail_screens.dart';
-import 'library_tools_screens.dart';
-import 'listening_rewind_screen.dart';
-import 'smart_playlist_screens.dart';
 
 /// Apple Music-inspired Library tab:
 /// 1. Songs (liked + playlist-added)
@@ -114,11 +111,13 @@ class _LibraryScreenState extends State<LibraryScreen> with CollapsingHeaderScro
                     leading: Icon(
                       downloadActionIcon(
                         DownloadsManager.instance.entryForTrack(track),
+                        source: track.source,
                       ),
                     ),
                     title: Text(
                       downloadActionLabel(
                         DownloadsManager.instance.entryForTrack(track),
+                        source: track.source,
                       ),
                     ),
                     onTap: () {
@@ -191,6 +190,7 @@ class _LibraryScreenState extends State<LibraryScreen> with CollapsingHeaderScro
             children: [
               Positioned.fill(
                 child: ListView(
+                  addRepaintBoundaries: false,
                   physics: const AlwaysScrollableScrollPhysics(
                     parent: BouncingScrollPhysics(),
                   ),
@@ -201,10 +201,6 @@ class _LibraryScreenState extends State<LibraryScreen> with CollapsingHeaderScro
                     bottomClearance,
                   ),
                   children: [
-                    // Seasonal Rewind banner (monthly or Dec yearly).
-                    const ListeningRewindBanner(
-                      margin: EdgeInsets.fromLTRB(20, 0, 20, 12),
-                    ),
                     // Apple Music-style category list (file-list style).
                     _LibraryCategoryRow(
                       icon: Icons.music_note_rounded,
@@ -248,27 +244,6 @@ class _LibraryScreenState extends State<LibraryScreen> with CollapsingHeaderScro
                         MaterialPageRoute(
                           builder: (_) =>
                               LibraryPlaylistsScreen(backend: widget.backend),
-                        ),
-                      ),
-                    ),
-                    const _CategoryDivider(),
-                    _LibraryCategoryRow(
-                      icon: Icons.auto_awesome_rounded,
-                      label: 'Smart playlists',
-                      count: store.smartPlaylists.length,
-                      onTap: () => Navigator.of(context).push(
-                        MaterialPageRoute(
-                          builder: (_) => const SmartPlaylistsScreen(),
-                        ),
-                      ),
-                    ),
-                    const _CategoryDivider(),
-                    _LibraryCategoryRow(
-                      icon: Icons.insights_rounded,
-                      label: 'Listening stats',
-                      onTap: () => Navigator.of(context).push(
-                        MaterialPageRoute(
-                          builder: (_) => const ListeningStatsScreen(),
                         ),
                       ),
                     ),

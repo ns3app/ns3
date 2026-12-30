@@ -199,26 +199,74 @@ pub(crate) fn format_js_error(ctx: &Ctx<'_>, error: rquickjs::Error) -> Ns3Error
 
 fn read_extension(path: &Path) -> Result<(String, String)> {
     if path.is_dir() {
-        let manifest = std::fs::read_to_string(path.join("manifest.json"))?;
-        let script = std::fs::read_to_string(path.join("index.js"))?;
+        let manifest = read_bounded_file(
+            &path.join("manifest.json"),
+            crate::package::MAX_MANIFEST_BYTES,
+        )?;
+        let script =
+            read_bounded_file(&path.join("index.js"), crate::package::MAX_SCRIPT_BYTES)?;
         return Ok((manifest, script));
     }
 
     let file = std::fs::File::open(path)?;
     let mut archive = zip::ZipArchive::new(file)?;
-    let manifest = read_zip_entry(&mut archive, "manifest.json")?;
-    let script = read_zip_entry(&mut archive, "index.js")?;
+    let manifest = read_zip_entry(
+        &mut archive,
+        "manifest.json",
+        crate::package::MAX_MANIFEST_BYTES,
+    )?;
+    let script = read_zip_entry(
+        &mut archive,
+        "index.js",
+        crate::package::MAX_SCRIPT_BYTES,
+    )?;
     Ok((manifest, script))
+}
+
+fn read_bounded_file(path: &Path, limit: usize) -> Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(Ns3Error::new(format!(
+            "`{}` exceeds the {limit} byte limit",
+            path.display()
+        )));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| Ns3Error::new(format!("`{}` is not valid UTF-8", path.display())))
 }
 
 fn read_zip_entry<R: Read + std::io::Seek>(
     archive: &mut zip::ZipArchive<R>,
     name: &str,
+    limit: usize,
 ) -> Result<String> {
     let mut entry = archive
         .by_name(name)
         .map_err(|_| Ns3Error::new(format!("missing {name} in extension package")))?;
-    let mut text = String::new();
-    entry.read_to_string(&mut text)?;
-    Ok(text)
+    if entry.encrypted() {
+        return Err(Ns3Error::new(
+            "encrypted extension packages are not supported",
+        ));
+    }
+    if entry.size() > limit as u64 {
+        return Err(Ns3Error::new(format!(
+            "`{name}` exceeds the {limit} byte limit"
+        )));
+    }
+    let mut bytes = Vec::new();
+    entry
+        .by_ref()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(Ns3Error::new(format!(
+            "`{name}` exceeds the {limit} byte limit"
+        )));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| Ns3Error::new(format!("`{name}` is not valid UTF-8")))
 }

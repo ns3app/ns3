@@ -33,18 +33,19 @@ class PlayerSheetController {
     return true;
   }
 
-  // Smooth critically damped spring (~420ms settle, zero overshoot wobble)
-  // so the right-side artwork arc reads clearly before controls appear.
+  // Lush critically damped spring (~620ms settle, zero overshoot wobble)
+  // so opening/closing feels unhurried and silky smooth while keeping the
+  // curved right-side artwork arc clearly readable.
   static const SpringDescription _settleSpring = SpringDescription(
     mass: 1.0,
-    stiffness: 195.0,
-    damping: 28.0,
+    stiffness: 105.0,
+    damping: 20.5,
   );
   static const Tolerance _springTolerance = Tolerance(
     distance: 0.001,
-    velocity: 0.005,
+    velocity: 0.008,
   );
-  static const double _velocityThreshold = 500.0;
+  static const double _velocityThreshold = 420.0;
   static const double _snapThreshold = 0.45;
 
   final AnimationController _controller;
@@ -70,6 +71,7 @@ class PlayerSheetController {
   /// Back exits Lyrics/Queue before collapsing the sheet.
   bool Function()? _innerBackHandler;
 
+  int _settleToken = 0;
   bool _disposed = false;
 
   /// Read-only view of the normalized progress animation (`0.0` to `1.0`).
@@ -104,9 +106,10 @@ class PlayerSheetController {
 
   Future<void> _settleTo(double target, {double velocityPxPerSec = 0.0}) {
     if (_disposed) return Future<void>.value();
+    final token = ++_settleToken;
     final span = travelDistance > 1.0 ? travelDistance : 600.0;
     // Negative screen-Y velocity moves the sheet upward (positive progress).
-    final unitVelocity = (-velocityPxPerSec / span).clamp(-3.8, 3.8);
+    final unitVelocity = (-velocityPxPerSec / span).clamp(-2.6, 2.6);
     final sim = SpringSimulation(
       _settleSpring,
       _controller.value,
@@ -115,7 +118,7 @@ class PlayerSheetController {
       tolerance: _springTolerance,
     );
     return _controller.animateWith(sim).then((_) {
-      if (!_disposed && !_controller.isAnimating) {
+      if (!_disposed && token == _settleToken && !_controller.isAnimating) {
         _controller.value = target;
       }
     });
@@ -141,13 +144,15 @@ class PlayerSheetController {
   /// Immediately snaps progress to [target] clamped to `[0.0, 1.0]`.
   void jumpTo(double target) {
     if (_disposed) return;
+    _settleToken++;
     _controller.value = target.clamp(0.0, 1.0);
   }
 
   /// Stops any running settle animation (e.g. when a finger grabs the sheet).
   void stopAnimation() {
-    if (_disposed || !_controller.isAnimating) return;
-    _controller.stop();
+    if (_disposed) return;
+    _settleToken++;
+    if (_controller.isAnimating) _controller.stop();
   }
 
   /// Updates expansion progress 1:1 with vertical finger movement.
@@ -155,6 +160,7 @@ class PlayerSheetController {
   /// Upward drag (`primaryDelta < 0`) increases progress toward `1.0`.
   void handleDragUpdate(double primaryDelta, double travelDistance) {
     if (_disposed || travelDistance <= 0) return;
+    _settleToken++;
     if (_controller.isAnimating) _controller.stop();
     _controller.value =
         (_controller.value - (primaryDelta / travelDistance)).clamp(0.0, 1.0);
@@ -202,6 +208,7 @@ class PlayerSheetController {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _settleToken++;
     if (identical(activeInstance, this)) {
       activeInstance = null;
     }

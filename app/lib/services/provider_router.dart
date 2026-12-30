@@ -213,7 +213,6 @@ class ProviderRouter {
       throw Exception('No enabled extension provides $capability');
     }
 
-    final now = _clock();
     Object? lastStructuredFailure;
     String? lastStructuredProvider;
     var hadException = false;
@@ -221,10 +220,11 @@ class ProviderRouter {
     final attempts = <String>[];
 
     for (final provider in candidates) {
+      final checkNow = _clock();
       final breakerKey = _breakerKey(capability, provider);
       final breaker = _breakers.putIfAbsent(breakerKey, _CircuitBreaker.new);
-      if (breaker.isOpen(now)) {
-        final remaining = breaker.remaining(now).inMilliseconds;
+      if (breaker.isOpen(checkNow)) {
+        final remaining = breaker.remaining(checkNow).inMilliseconds;
         failures.add(
           '$provider: circuit open for ${(remaining / 1000).ceil()}s',
         );
@@ -239,7 +239,7 @@ class ProviderRouter {
         final result = await invoke(provider, method, args);
         if (isUnsuccessfulProviderResult(result)) {
           breaker.recordFailure(
-            now,
+            _clock(),
             threshold: failureThreshold,
             cooldown: cooldown,
           );
@@ -264,7 +264,7 @@ class ProviderRouter {
         }
         hadException = true;
         breaker.recordFailure(
-          now,
+          _clock(),
           threshold: failureThreshold,
           cooldown: cooldown,
         );

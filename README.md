@@ -46,8 +46,8 @@ ns3/
 │   │   │                         smart playlists, stats, backup/restore, retag
 │   │   └── widgets/              CoverArt, MiniPlayer, ExtensionSettingsForm,
 │   │                             Download actions / offline badges
-│   ├── assets/extensions/        Bundled ns3-stream, ns3-amazon-music,
-│   │                             ns3-source packages (.ns3ext)
+│   ├── assets/                   App icons and fonts (extensions live in
+│   │                             the separate ns3-extensions repository)
 │   └── android/                  Gradle project (applicationId com.music.ns3)
 ├── backend/                      Rust extension runtime
 │   ├── src/
@@ -96,10 +96,14 @@ ns3/
 
 ## Extension platform (P0)
 
-- **Bundled extensions:** `ns3-stream` (v1.3.0), `ns3-amazon-music` (v1.0.0) and
-  `ns3-source` (v1.0.0) install, enable and load independently. Each enabled
-  extension runs in its own Dart worker isolate; a failure in one does not take
-  down the others.
+- **Remote extensions repository:** Extensions live separately in
+  `https://github.com/ns3app/ns3-extensions` and load through the official
+  registry (`https://raw.githubusercontent.com/ns3app/ns3-extensions/main/registry.json`).
+  No `.ns3ext` packages are bundled inside the app repository or APK.
+  On fresh install, the app downloads and installs official extensions during
+  boot; on later launches it boots immediately from disk and checks for
+  updates in the background. Each enabled extension runs in its own Dart
+  worker isolate; a failure in one does not take down the others.
 - **Package format:** a `.ns3ext` is a ZIP containing only `manifest.json` and
   `index.js`. The Rust helpers reject extra entries/directories, encrypted
   archives, oversized files (≤25 MB archive, ≤1 MB manifest, ≤10 MB script,
@@ -118,8 +122,8 @@ ns3/
   `{settings, secretsSet, missingRequired}` and never expose secret values.
   Every write is validated against the declaring extension's manifest settings.
 - **Storage layout:** packages under `<filesDir>/extensions/packages/` with
-  `installed.json`; bundled staging under `<filesDir>/bundled-extensions/`;
-  extension data under `<filesDir>/extension-data/<name>/`.
+  `installed.json`, `registry.json`, and `registry_sync_state.json`; extension
+  data under `<filesDir>/extension-data/<name>/`.
 - **UI:** Settings → Extensions lists every extension with status/errors and
   enable/disable/uninstall controls; per-extension detail pages render settings
   generically (`string`, `text`, `password`, `number`, `boolean`, `select`,
@@ -349,11 +353,15 @@ ns3/
 
 ## Kaise kaam karta hai
 
-1. Flutter boot par teeno bundled packages (`ns3-stream`,
-   `ns3-amazon-music`, `ns3-source`) `bundled-extensions/` me refresh hote hain
-   aur package store me install/update hote hain; installed/enabled state aur
-   settings preserve rehti hain. Har enabled extension apne alag Dart worker
-   isolate me chalti hai, isliye ek extension ka failure baaki ko nahi rokta.
+1. Flutter boot par local `extensions/` package store load hota hai. Agar
+   fresh install hai (koi extension installed nahi), to app official registry
+   (`https://raw.githubusercontent.com/ns3app/ns3-extensions/main/registry.json`)
+   se extensions download aur install karta hai; offline ho to cleanly boot ho
+   jaata hai. Subsequent launches par app turant local cache se start hota hai
+   aur background me registry updates sync karta hai. Manually uninstalled
+   extensions `registry_sync_state.json` me record hote hain taaki woh dobara
+   auto-install na hon. Har enabled extension apne alag Dart worker isolate me
+   chalti hai, isliye ek extension ka failure baaki ko nahi rokta.
 2. Rust helpers manifest, package/trust, settings/secrets aur registry validate
    karte hain. Extension worker isolate ke andar QuickJS sandbox me `index.js`
    chalti hai.
@@ -417,7 +425,7 @@ dart run bin/provider_router_smoke.dart
 # enable/disable, registry cache/update/install, provider calls,
 # local install/uninstall/data wipe
 dart run bin/extension_manager_smoke.dart \
-  ../../backend/target/debug/libns3_core.so ../../app/assets/extensions
+  ../../backend/target/debug/libns3_core.so ../../../ns3-extensions/packages
 ```
 
 ## Build Android APK
@@ -444,6 +452,27 @@ flutter build apk --release
 ```
 
 Output: `app/build/app/outputs/flutter-apk/app-release.apk`
+
+### Shared owner Apple Music account build
+
+Agar sab users ko ek hi owner Apple Music account se stream karna hai (per-user
+sign-in ke bina), build ke waqt owner session inject karein:
+
+1. Owner setup build (bina shared token) me Settings → ns3 Apple Music →
+   Connect se apne Apple account se sign in karein, phir
+   **Owner: Export Session for Shared Build** tap karein. Ye
+   `Downloads/ns3-owner-secrets.json` likhta hai. Copy karne ke baad is file
+   ko device se delete kar dein; ismein owner token hota hai.
+2. Us file ko `app/owner_secrets.json` par copy karein (ya
+   `app/owner_secrets.example.json` se manual banayein). File gitignored hai;
+   token chat, logs ya public settings me share na karein.
+3. `cd app && flutter build apk --release --dart-define-from-file=owner_secrets.json`
+
+Is build me `Connect` / `Reconnect` / owner export UI hide rehta hai aur sab
+Apple streams bundled owner account se hote hain. Token expire hone par fresh
+token ke saath naya APK build karna hoga. Note: APK ke andar bundled token
+extract kiya ja sakta hai, isliye ye build sirf trusted distribution ke liye
+use karein.
 
 Notes:
 

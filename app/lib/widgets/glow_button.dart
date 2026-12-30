@@ -73,6 +73,7 @@ class _GlowSurfaceState extends State<GlowSurface>
     if (!_enabled) return;
     _pressed = false;
     widget.onTap!();
+    if (!mounted) return;
     final token = ++_pulseToken;
     _pulsing = true;
     if (_glowCtrl.value < 1.0) {

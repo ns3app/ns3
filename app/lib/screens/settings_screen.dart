@@ -640,7 +640,10 @@ class _SettingsScreenState extends State<SettingsScreen>
                     16,
                     mediaPadding.bottom + 32,
                   ),
-                  sliver: SliverList.list(children: bodyChildren),
+                  sliver: SliverList.list(
+                    addRepaintBoundaries: false,
+                    children: bodyChildren,
+                  ),
                 ),
               ],
             ),
@@ -653,6 +656,7 @@ class _SettingsScreenState extends State<SettingsScreen>
             children: [
               Positioned.fill(
                 child: ListView(
+                  addRepaintBoundaries: false,
                   physics: const AlwaysScrollableScrollPhysics(
                     parent: BouncingScrollPhysics(),
                   ),

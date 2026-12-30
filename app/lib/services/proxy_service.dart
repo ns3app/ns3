@@ -152,7 +152,18 @@ class ProxyService {
   final ValueNotifier<ProxyStatusSnapshot> status =
       ValueNotifier<ProxyStatusSnapshot>(const ProxyStatusSnapshot());
   final ValueNotifier<bool> busy = ValueNotifier<bool>(false);
+  int _activeOps = 0;
   final ValueNotifier<String?> lastTestMessage = ValueNotifier<String?>(null);
+
+  void _beginOp() {
+    _activeOps++;
+    if (!busy.value) busy.value = true;
+  }
+
+  void _endOp() {
+    if (_activeOps > 0) _activeOps--;
+    if (_activeOps == 0 && busy.value) busy.value = false;
+  }
 
   bool _isMissingSymbol(Object error) {
     final text = '$error'.toLowerCase();
@@ -259,7 +270,7 @@ class ProxyService {
     BackendClient backend, {
     String? country,
   }) async {
-    busy.value = true;
+    _beginOp();
     lastTestMessage.value = null;
     try {
       final raw = await backend.manager.callStatelessIsolate(
@@ -282,7 +293,7 @@ class ProxyService {
       }
       rethrow;
     } finally {
-      busy.value = false;
+      _endOp();
     }
   }
 
@@ -290,7 +301,7 @@ class ProxyService {
     BackendClient backend, {
     String? url,
   }) async {
-    busy.value = true;
+    _beginOp();
     try {
       final raw = await backend.manager.callStatelessIsolate(
         'ns3_proxy_test',
@@ -310,7 +321,7 @@ class ProxyService {
       }
       return 'No response';
     } finally {
-      busy.value = false;
+      _endOp();
     }
   }
 }

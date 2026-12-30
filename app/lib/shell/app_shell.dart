@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -44,6 +43,10 @@ class _AppShellState extends State<AppShell>
     duration: const Duration(milliseconds: 220),
     value: 1.0,
   );
+  late final CurvedAnimation _tabFadeAnim = CurvedAnimation(
+    parent: _tabFade,
+    curve: Curves.easeOutCubic,
+  );
   late final PlayerSheetController _sheetController = PlayerSheetController(
     vsync: this,
   );
@@ -73,10 +76,7 @@ class _AppShellState extends State<AppShell>
         tabIndex: _libraryTab,
         onOpenSearch: () => _selectTab(2),
       ),
-      SearchScreen(
-        backend: widget.backend,
-        onOpenSettings: () => _selectTab(3),
-      ),
+      SearchScreen(backend: widget.backend),
       SettingsScreen(backend: widget.backend),
     ];
     AppLog.instance.info('app', 'UI ready');
@@ -103,6 +103,7 @@ class _AppShellState extends State<AppShell>
     _rectTracker.dispose();
     _sheetController.dispose();
     _libraryTab.dispose();
+    _tabFadeAnim.dispose();
     _tabFade.dispose();
     super.dispose();
   }
@@ -199,7 +200,6 @@ class _AppShellState extends State<AppShell>
               selectedIcon: Icons.search_rounded,
               label: 'Search',
               selected: _index == 2,
-              isSearchFlip: true,
               onTap: () => _selectTab(2),
             ),
             _NavItem(
@@ -273,6 +273,9 @@ class _AppShellState extends State<AppShell>
       },
       child: Scaffold(
         extendBody: true,
+        // Keep the bottom nav bar, mini player, and morph host pinned at the
+        // bottom edge behind the soft keyboard instead of floating upward.
+        resizeToAvoidBottomInset: false,
         // Share a single backdrop snapshot across navBar + mini player pill so
         // Impeller runs half as many blur readbacks during vertical drags.
         body: BackdropGroup(
@@ -283,10 +286,7 @@ class _AppShellState extends State<AppShell>
                 top: false,
                 bottom: false,
                 child: FadeTransition(
-                  opacity: CurvedAnimation(
-                    parent: _tabFade,
-                    curve: Curves.easeOutCubic,
-                  ),
+                  opacity: _tabFadeAnim,
                   child: IndexedStack(index: _index, children: _pages),
                 ),
               ),
@@ -324,6 +324,8 @@ class _AppShellState extends State<AppShell>
                       fullHorizontalOffset: _fullDx,
                       sharedArtwork: SharedMorphArtwork(
                         artworkUrl: track.images,
+                        trackKey: track.id,
+                        skipDirection: player.lastSkipDirection,
                         playing: player.playing && !player.loading,
                         progress: _sheetController.animation,
                       ),
@@ -369,7 +371,6 @@ class _NavItem extends StatefulWidget {
   final IconData selectedIcon;
   final String label;
   final bool selected;
-  final bool isSearchFlip;
   final VoidCallback onTap;
 
   const _NavItem({
@@ -377,7 +378,6 @@ class _NavItem extends StatefulWidget {
     required this.selectedIcon,
     required this.label,
     required this.selected,
-    this.isSearchFlip = false,
     required this.onTap,
   });
 
@@ -388,18 +388,13 @@ class _NavItem extends StatefulWidget {
 class _NavItemState extends State<_NavItem> with SingleTickerProviderStateMixin {
   late final AnimationController _selectCtrl = AnimationController(
     vsync: this,
-    duration: Duration(milliseconds: widget.isSearchFlip ? 340 : 280),
-    reverseDuration: Duration(milliseconds: widget.isSearchFlip ? 320 : 240),
+    duration: const Duration(milliseconds: 280),
+    reverseDuration: const Duration(milliseconds: 240),
     value: widget.selected ? 1.0 : 0.0,
   );
   late final CurvedAnimation _selectAnim = CurvedAnimation(
     parent: _selectCtrl,
     curve: Curves.easeOutCubic,
-    reverseCurve: Curves.easeInOutCubic,
-  );
-  late final CurvedAnimation _flipAnim = CurvedAnimation(
-    parent: _selectCtrl,
-    curve: Curves.easeInOutCubic,
     reverseCurve: Curves.easeInOutCubic,
   );
 
@@ -418,7 +413,6 @@ class _NavItemState extends State<_NavItem> with SingleTickerProviderStateMixin 
   @override
   void dispose() {
     _selectAnim.dispose();
-    _flipAnim.dispose();
     _selectCtrl.dispose();
     super.dispose();
   }
@@ -455,40 +449,29 @@ class _NavItemState extends State<_NavItem> with SingleTickerProviderStateMixin 
                       height: 28,
                       child: Transform.scale(
                         scale: iconScale,
-                        child: widget.isSearchFlip
-                            ? Center(
-                                child: CustomPaint(
-                                  size: const Size.square(24),
-                                  painter: _SearchFlipIconPainter(
-                                    progress: _flipAnim.value,
-                                    color: iconColor,
-                                    strokeWidth: 2.0 + 0.55 * t,
-                                  ),
+                        child: Stack(
+                          alignment: Alignment.center,
+                          children: [
+                            if (t < 1.0)
+                              Opacity(
+                                opacity: (1.0 - t).clamp(0.0, 1.0),
+                                child: Icon(
+                                  widget.icon,
+                                  size: 24,
+                                  color: iconColor,
                                 ),
-                              )
-                            : Stack(
-                                alignment: Alignment.center,
-                                children: [
-                                  if (t < 1.0)
-                                    Opacity(
-                                      opacity: (1.0 - t).clamp(0.0, 1.0),
-                                      child: Icon(
-                                        widget.icon,
-                                        size: 24,
-                                        color: iconColor,
-                                      ),
-                                    ),
-                                  if (t > 0.0)
-                                    Opacity(
-                                      opacity: t.clamp(0.0, 1.0),
-                                      child: Icon(
-                                        widget.selectedIcon,
-                                        size: 24,
-                                        color: iconColor,
-                                      ),
-                                    ),
-                                ],
                               ),
+                            if (t > 0.0)
+                              Opacity(
+                                opacity: t.clamp(0.0, 1.0),
+                                child: Icon(
+                                  widget.selectedIcon,
+                                  size: 24,
+                                  color: iconColor,
+                                ),
+                              ),
+                          ],
+                        ),
                       ),
                     ),
                     ClipRect(
@@ -530,73 +513,4 @@ class _NavItemState extends State<_NavItem> with SingleTickerProviderStateMixin 
       ),
     );
   }
-}
-
-/// Play Store-style Search nav icon: flips 180° around its own 45° handle
-/// diagonal axis whenever entering or leaving the Search tab, keeping stroke
-/// thickness razor-uniform through the edge-on midpoint.
-class _SearchFlipIconPainter extends CustomPainter {
-  const _SearchFlipIconPainter({
-    required this.progress,
-    required this.color,
-    required this.strokeWidth,
-  });
-
-  final double progress;
-  final Color color;
-  final double strokeWidth;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = strokeWidth
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round
-      ..isAntiAlias = true;
-
-    final center = Offset(size.width / 2, size.height / 2);
-    const lensRadius = 6.2;
-    const lensY = -2.1;
-    const handleStartY = lensY + lensRadius;
-    const handleEndY = 9.4;
-
-    canvas.save();
-    canvas.translate(center.dx, center.dy);
-    // Align handle diagonal (top-left -> bottom-right) along local +Y.
-    canvas.rotate(-math.pi / 4);
-
-    final widthFactor = math.cos(math.pi * progress.clamp(0.0, 1.0)).abs();
-    final rx = lensRadius * widthFactor;
-    if (rx < 0.12) {
-      canvas.drawLine(
-        const Offset(0, lensY - lensRadius),
-        const Offset(0, handleStartY),
-        paint,
-      );
-    } else {
-      canvas.drawOval(
-        Rect.fromCenter(
-          center: const Offset(0, lensY),
-          width: rx * 2,
-          height: lensRadius * 2,
-        ),
-        paint,
-      );
-    }
-
-    canvas.drawLine(
-      const Offset(0, handleStartY),
-      const Offset(0, handleEndY),
-      paint,
-    );
-    canvas.restore();
-  }
-
-  @override
-  bool shouldRepaint(_SearchFlipIconPainter oldDelegate) =>
-      oldDelegate.progress != progress ||
-      oldDelegate.color != color ||
-      oldDelegate.strokeWidth != strokeWidth;
 }

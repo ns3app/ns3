@@ -271,7 +271,8 @@ class SmartPlaylistService {
         final last = stat.lastPlayedMs;
         if (op == 'never' || op == 'not_played') return last <= 0;
         if (op == 'played' || op == 'ever') return last > 0;
-        final days = double.tryParse(value) ?? 0;
+        final days = double.tryParse(value);
+        if (days == null) return false;
         if (op == 'within') {
           if (last <= 0) return false;
           return context.nowMs - last <= days * 86400000.0;
@@ -279,7 +280,8 @@ class SmartPlaylistService {
         if (op == 'older_than' || op == 'before') {
           return last <= 0 || context.nowMs - last > days * 86400000.0;
         }
-        final ageDays = last <= 0 ? -1.0 : (context.nowMs - last) / 86400000.0;
+        if (last <= 0) return false;
+        final ageDays = (context.nowMs - last) / 86400000.0;
         return _numberMatch(ageDays, op, value);
       default:
         return false;

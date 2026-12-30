@@ -22,9 +22,6 @@ dev_dependencies:
 flutter:
   uses-material-design: true
   assets:
-    - assets/extensions/ns3-stream.ns3ext
-    - assets/extensions/ns3-amazon-music.ns3ext
-    - assets/extensions/ns3-source.ns3ext
     - assets/images/logo.png
     - assets/images/logo-transparent.png
     - assets/images/logo-transparent-dark.png

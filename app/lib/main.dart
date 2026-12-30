@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:audio_service/audio_service.dart';
 import 'package:dynamic_color/dynamic_color.dart';
@@ -11,10 +10,12 @@ import 'paths.dart';
 import 'routes/page_transitions.dart';
 import 'screens/logs_screen.dart';
 import 'services/app_log.dart';
+import 'services/apple_music_auth.dart';
 import 'services/audio_handler.dart';
 import 'services/extension_settings.dart';
 import 'services/library_store.dart';
 import 'services/player_controller.dart';
+import 'services/provider_guard.dart';
 import 'services/proxy_service.dart';
 import 'services/user_profile_store.dart';
 import 'shell/app_shell.dart';
@@ -42,12 +43,6 @@ Future<void> _loadWallpaperColor() async {
   }
 }
 
-const List<(String, String)> _bundledExtensionAssets = [
-  ('ns3-stream', 'assets/extensions/ns3-stream.ns3ext'),
-  ('ns3-amazon-music', 'assets/extensions/ns3-amazon-music.ns3ext'),
-  ('ns3-source', 'assets/extensions/ns3-source.ns3ext'),
-];
-
 void _extensionManagerLog(
   String level,
   String tag,
@@ -70,57 +65,61 @@ void _extensionManagerLog(
   }
 }
 
-/// Stages all bundled `.ns3ext` packages into app storage and starts one
-/// isolate per installed extension via [ExtensionManager].
-Future<BackendClient> bootBackend() async {
+Future<void> _applyExtensionPostSync(
+  BackendClient client, {
+  required bool refreshAppleSession,
+}) async {
+  if (refreshAppleSession &&
+      AppleMusicAuthService.hasSharedOwnerSession &&
+      client.extensionInfo(kAppleMusicSource) != null) {
+    await AppleMusicAuthService.applySharedOwnerSession(client);
+  }
+  if (client.extensions.isNotEmpty) {
+    await ExtensionSettings.instance.load(client);
+    await ProxyService.instance.syncFromStore(client);
+  }
+}
+
+Future<void> _syncExtensionsInBackground(BackendClient client) async {
+  final summary = await client.syncDefaultRegistry();
+  if (summary.changed) {
+    final appleChanged = summary.installed.contains(kAppleMusicSource) ||
+        summary.updated.contains(kAppleMusicSource);
+    await _applyExtensionPostSync(client, refreshAppleSession: appleChanged);
+  }
+}
+
+/// Starts the extension manager from locally installed packages and connects
+/// to the remote ns3 extension registry.
+///
+/// On a fresh install with no local extensions, downloads and installs the
+/// official registry packages during boot (failing softly if offline). On
+/// subsequent launches, boots immediately from disk and checks for updates in
+/// the background so extension fixes ship without updating the app.
+Future<BackendClient> bootBackend({
+  void Function(String status)? onStatus,
+}) async {
   ExtensionManager? manager;
   try {
     final basePath = await filesDir();
-
-    final bundledDir = Directory('$basePath/bundled-extensions');
-    await bundledDir.create(recursive: true);
-    final bundled = <BundledExtension>[];
-    for (final item in _bundledExtensionAssets) {
-      // Always refresh staged copies from the bundled assets so extension
-      // updates ship with the app.
-      final data = await rootBundle.load(item.$2);
-      final extensionFile = File('${bundledDir.path}/${item.$1}.ns3ext');
-      await extensionFile.writeAsBytes(
-        data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
-        flush: true,
-      );
-      bundled.add(BundledExtension(name: item.$1, path: extensionFile.path));
-    }
-
-    // Older app versions wrote a single package directly beside the store;
-    // the package store now keeps packages under `extensions/packages/`.
-    final legacyPackage = File('$basePath/extensions/ns3-stream.ns3ext');
-    if (await legacyPackage.exists()) {
-      try {
-        await legacyPackage.delete();
-      } catch (error) {
-        AppLog.instance.warn(
-          'boot',
-          'could not remove legacy extension copy: $error',
-        );
-      }
-    }
-
-    AppLog.instance.info(
-      'boot',
-      'bundled extension assets staged (${bundled.length})',
-    );
-
     final created = ExtensionManager(
       basePath: basePath,
       log: _extensionManagerLog,
     );
     manager = created;
-    await created.initialize(bundled: bundled);
+    await created.initialize();
 
     final client = BackendClient.fromManager(created);
-    await ExtensionSettings.instance.load(client);
-    await ProxyService.instance.syncFromStore(client);
+    if (client.extensions.isEmpty) {
+      final summary = await client.syncDefaultRegistry(onStatus: onStatus);
+      await _applyExtensionPostSync(
+        client,
+        refreshAppleSession: summary.installed.contains(kAppleMusicSource),
+      );
+    } else {
+      await _applyExtensionPostSync(client, refreshAppleSession: true);
+      unawaited(_syncExtensionsInBackground(client));
+    }
 
     final loadedCount = created.extensions.where((info) => info.loaded).length;
     AppLog.instance.info(
@@ -195,13 +194,15 @@ Future<void> _bootstrap() async {
   runApp(const Ns3App());
 }
 
-Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
-  // Draw behind the system status and navigation bars on Android (edge to edge).
-  SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-  await AppLog.instance.init();
-  AppLog.instance.installErrorHandlers();
-  await runZonedGuarded(_bootstrap, (error, stack) {
+void main() {
+  runZonedGuarded(() async {
+    WidgetsFlutterBinding.ensureInitialized();
+    // Draw behind the system status and navigation bars on Android (edge to edge).
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    await AppLog.instance.init();
+    AppLog.instance.installErrorHandlers();
+    await _bootstrap();
+  }, (error, stack) {
     AppLog.instance.error('zone', 'uncaught zone error', error, stack);
   });
 }
@@ -223,9 +224,11 @@ ThemeData ns3Theme(
       ? baseScheme.copyWith(
           surface: const Color(0xFF000000),
           surfaceContainerLowest: const Color(0xFF000000),
-          surfaceContainerLow: const Color(0xFF0A0A0C),
-          surfaceContainer: const Color(0xFF101013),
-          surfaceContainerHigh: const Color(0xFF16161A),
+          // Keep elevated dark surfaces slightly above the near-black OLED
+          // response trough so cards and text do not black-smear while scrolling.
+          surfaceContainerLow: const Color(0xFF121215),
+          surfaceContainer: const Color(0xFF18181C),
+          surfaceContainerHigh: const Color(0xFF222226),
         )
       : baseScheme;
 
@@ -569,11 +572,19 @@ class BootScreen extends StatefulWidget {
 }
 
 class _BootScreenState extends State<BootScreen> {
-  late Future<BackendClient> _backend = bootBackend();
+  String _bootStatus = '';
+  late Future<BackendClient> _backend = _startBackend();
+
+  Future<BackendClient> _startBackend() => bootBackend(
+        onStatus: (status) {
+          if (mounted) setState(() => _bootStatus = status);
+        },
+      );
 
   void _retry() {
     setState(() {
-      _backend = bootBackend();
+      _bootStatus = '';
+      _backend = _startBackend();
     });
   }
 
@@ -607,7 +618,7 @@ class _BootScreenState extends State<BootScreen> {
                     ),
                     const SizedBox(height: 18),
                     const Text(
-                      'Extension failed to load',
+                      'Could not start ns3',
                       style: TextStyle(
                         fontSize: 20,
                         fontWeight: FontWeight.bold,
@@ -676,6 +687,16 @@ class _BootScreenState extends State<BootScreen> {
                     height: 28,
                     child: CircularProgressIndicator(strokeWidth: 3),
                   ),
+                  if (_bootStatus.isNotEmpty) ...[
+                    const SizedBox(height: 16),
+                    Text(
+                      _bootStatus,
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),

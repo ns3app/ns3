@@ -348,7 +348,7 @@ class BackupService {
 
     var downloadEntries = 0;
     final manager = _downloads;
-    if (restoreDownloads && parsed.downloads.isNotEmpty) {
+    if (restoreDownloads && (parsed.downloads.isNotEmpty || !merge)) {
       if (manager != null) {
         try {
           downloadEntries = await manager.restoreBackupEntries(
@@ -461,6 +461,7 @@ class BackupService {
 
   static bool _isSafeExtensionName(String name) =>
       name.isNotEmpty &&
+      name != '.' &&
       !name.contains('/') &&
       !name.contains('\\') &&
       !name.contains('..');

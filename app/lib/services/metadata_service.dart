@@ -9,6 +9,7 @@ import '../models.dart';
 import '../paths.dart';
 import 'app_log.dart';
 import 'library_store.dart';
+import 'provider_guard.dart';
 
 /// Optional MusicBrainz lookup hook (injectable in tests).
 typedef MusicBrainzLookup = Future<Track?> Function(Track track);
@@ -65,6 +66,7 @@ class MetadataService {
   BackendClient? _backend;
   final Map<String, _CachedTrack> _cache = {};
   final Map<String, Future<Track>> _inflight = {};
+  int _cacheEpoch = 0;
   Future<void> _saveTail = Future<void>.value();
   Future<void>? _loadFuture;
   bool _dirty = false;
@@ -106,6 +108,10 @@ class MetadataService {
         if (rawTrack is! Map) continue;
         final track = Track.fromJson(Map<String, dynamic>.from(rawTrack));
         if (track.id.isEmpty) continue;
+        if (isOnlineOnlySource(track.source) ||
+            key.startsWith('$kAppleMusicSource|')) {
+          continue;
+        }
         _cache[key] = _CachedTrack(
           track: track,
           updatedAtMs: (value['updatedAtMs'] as num?)?.toInt() ?? 0,
@@ -151,15 +157,18 @@ class MetadataService {
     final pending = _inflight[key];
     if (pending != null && !forceRefresh) return pending;
 
-    final future =
-        _enrichRemote(backend, track, key).catchError((Object error) {
+    final epoch = _cacheEpoch;
+    late final Future<Track> future;
+    future = _enrichRemote(backend, track, key, epoch).catchError((Object error) {
       AppLog.instance.debug(
         'metadata',
         'enrichment failed for ${track.id}: $error',
       );
       return _cache[key]?.track ?? track;
     }).whenComplete(() {
-      _inflight.remove(key);
+      if (identical(_inflight[key], future)) {
+        _inflight.remove(key);
+      }
     });
     _inflight[key] = future;
     return future;
@@ -169,6 +178,7 @@ class MetadataService {
     BackendClient backend,
     Track track,
     String key,
+    int epoch,
   ) async {
     var result = track;
     final source = track.source;
@@ -228,14 +238,20 @@ class MetadataService {
       }
     }
 
+    if (epoch != _cacheEpoch) return result;
+    final onlineOnly = isOnlineOnlySource(track.source) ||
+        isOnlineOnlySource(result.source) ||
+        key.startsWith('$kAppleMusicSource|');
     if (_changed(track, result) || !_cache.containsKey(key)) {
       _cache[key] = _CachedTrack(
         track: result,
         updatedAtMs: DateTime.now().millisecondsSinceEpoch,
       );
       _trimCache();
-      _dirty = true;
-      unawaited(_scheduleSave());
+      if (!onlineOnly) {
+        _dirty = true;
+        unawaited(_scheduleSave());
+      }
     } else {
       // Refresh timestamp so frequently used entries survive trimming.
       final existing = _cache[key];
@@ -269,10 +285,12 @@ class MetadataService {
       'version': 1,
       'entries': {
         for (final entry in _cache.entries)
-          entry.key: {
-            'track': entry.value.track.toJson(),
-            'updatedAtMs': entry.value.updatedAtMs,
-          },
+          if (!isOnlineOnlySource(entry.value.track.source) &&
+              !entry.key.startsWith('$kAppleMusicSource|'))
+            entry.key: {
+              'track': entry.value.track.toJson(),
+              'updatedAtMs': entry.value.updatedAtMs,
+            },
       },
     };
     _saveTail = _saveTail.then<void>((_) {}, onError: (_) {}).then((_) async {
@@ -291,6 +309,7 @@ class MetadataService {
 
   /// Clear in-memory + on-disk metadata cache.
   Future<void> clearCache() async {
+    _cacheEpoch++;
     _cache.clear();
     _dirty = true;
     await _scheduleSave();
@@ -481,6 +500,8 @@ class MetadataService {
     return out;
   }
 
+  static final RegExp _metaNonAlphaNumRe = RegExp(r'[^\p{L}\p{N}]+', unicode: true);
+
   static String _normalizeTitle(String value) => value
       .toLowerCase()
       .replaceAll(
@@ -488,20 +509,22 @@ class MetadataService {
             r'\s*[\(\[][^\)\]]*(?:feat|ft\.?|remaster|version|edit|live|mono|stereo|official|audio|video|lyric)[^\)\]]*[\)\]]'),
         '',
       )
-      .replaceAll(RegExp(r'[^a-z0-9]+'), ' ')
+      .replaceAll(_metaNonAlphaNumRe, ' ')
       .replaceAll(RegExp(r'\s+'), ' ')
       .trim();
 
   static Set<String> _artistTokens(String value) => value
       .toLowerCase()
       .split(RegExp(r'\s*(?:,|&|×|/|\bfeat\.?\b|\bft\.?\b|\band\b|\bx\b)\s*'))
-      .map((entry) => entry.replaceAll(RegExp(r'[^a-z0-9]+'), ' ').trim())
+      .map((entry) => entry.replaceAll(_metaNonAlphaNumRe, ' ').trim())
       .where((entry) => entry.isNotEmpty)
       .toSet();
 
   static bool _matches(Track base, Track candidate) {
-    final aIsrc = base.isrc.trim().toUpperCase();
-    final bIsrc = candidate.isrc.trim().toUpperCase();
+    final aIsrc =
+        base.isrc.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]'), '');
+    final bIsrc =
+        candidate.isrc.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]'), '');
     if (aIsrc.isNotEmpty && bIsrc.isNotEmpty) {
       if (aIsrc != bIsrc) return false;
       return true;
@@ -550,12 +573,24 @@ class MetadataService {
         track.copyright.isEmpty;
   }
 
+  static String _escapeLucene(String value) =>
+      value.replaceAll(r'\', r'\\').replaceAll('"', r'\"').trim();
+
   Future<Track?> _lookupMusicBrainz(Track track) async {
-    final isrc = track.isrc.trim();
-    final query = isrc.isNotEmpty
-        ? 'isrc:$isrc'
-        : 'recording:"${track.name}" AND artist:"${track.artists}"';
-    if (query.trim().isEmpty) return null;
+    final isrc =
+        track.isrc.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]'), '');
+    final name = _escapeLucene(track.name);
+    final artists = _escapeLucene(track.artists);
+    final String query;
+    if (isrc.isNotEmpty) {
+      query = 'isrc:$isrc';
+    } else if (name.isEmpty) {
+      return null;
+    } else if (artists.isNotEmpty) {
+      query = 'recording:"$name" AND artist:"$artists"';
+    } else {
+      query = 'recording:"$name"';
+    }
     final client = HttpClient()..connectionTimeout = _networkTimeout;
     try {
       final uri = Uri.https('musicbrainz.org', '/ws/2/recording/', {
@@ -568,7 +603,10 @@ class MetadataService {
       req.headers.set(HttpHeaders.acceptHeader, 'application/json');
       final res = await req.close().timeout(_networkTimeout);
       if (res.statusCode != 200) {
-        await res.drain<void>();
+        await res
+            .drain<void>()
+            .timeout(const Duration(seconds: 2))
+            .catchError((_) {});
         return null;
       }
       final body = await res.transform(utf8.decoder).join().timeout(

@@ -5,10 +5,15 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
+import 'package:flutter/foundation.dart';
 
 import 'extension_log.dart';
 import 'extension_session.dart';
 import 'provider_router.dart';
+
+/// Official remote extension registry for ns3.
+const String kDefaultExtensionRegistryUrl =
+    'https://raw.githubusercontent.com/ns3app/ns3-extensions/main/registry.json';
 
 typedef _StatelessNative = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _StatelessDart = Pointer<Utf8> Function(Pointer<Utf8>);
@@ -221,6 +226,114 @@ class RegistryFetchResult {
   }
 }
 
+/// Outcome of planning a sync between installed extensions and a registry index.
+class RegistrySyncPlan {
+  final List<RegistryEntryInfo> toInstall;
+  final List<RegistryEntryInfo> toUpdate;
+
+  const RegistrySyncPlan({
+    required this.toInstall,
+    required this.toUpdate,
+  });
+
+  bool get isEmpty => toInstall.isEmpty && toUpdate.isEmpty;
+}
+
+/// Summary returned after syncing installed extensions with a remote registry.
+class RegistrySyncSummary {
+  final String url;
+  final RegistryFetchResult? registry;
+  final List<String> installed;
+  final List<String> updated;
+  final List<String> skippedDismissed;
+  final Map<String, String> errors;
+  final String? registryError;
+
+  const RegistrySyncSummary({
+    required this.url,
+    this.registry,
+    this.installed = const [],
+    this.updated = const [],
+    this.skippedDismissed = const [],
+    this.errors = const {},
+    this.registryError,
+  });
+
+  bool get changed => installed.isNotEmpty || updated.isNotEmpty;
+}
+
+/// Compares two semver strings (`< 0`, `0`, `> 0`), ignoring leading `v` and
+/// build metadata (`+...`).
+int compareExtensionVersions(String left, String right) {
+  ({List<int> core, List<String> pre}) parse(String text) {
+    final noBuild =
+        text.trim().replaceFirst(RegExp(r'^v'), '').split('+').first;
+    final dash = noBuild.indexOf('-');
+    final coreStr = dash >= 0 ? noBuild.substring(0, dash) : noBuild;
+    final preStr = dash >= 0 ? noBuild.substring(dash + 1) : '';
+    final numbers =
+        coreStr.split('.').map((part) => int.tryParse(part) ?? 0).toList();
+    while (numbers.length < 3) {
+      numbers.add(0);
+    }
+    final pre = preStr.isEmpty
+        ? const <String>[]
+        : preStr.split('.').where((p) => p.isNotEmpty).toList();
+    return (core: numbers, pre: pre);
+  }
+
+  final a = parse(left);
+  final b = parse(right);
+  final maxCore = a.core.length > b.core.length ? a.core.length : b.core.length;
+  for (var i = 0; i < maxCore; i++) {
+    final av = i < a.core.length ? a.core[i] : 0;
+    final bv = i < b.core.length ? b.core[i] : 0;
+    if (av != bv) return av < bv ? -1 : 1;
+  }
+  if (a.pre.isEmpty && b.pre.isEmpty) return 0;
+  if (a.pre.isEmpty) return 1;
+  if (b.pre.isEmpty) return -1;
+  final minPre = a.pre.length < b.pre.length ? a.pre.length : b.pre.length;
+  for (var i = 0; i < minPre; i++) {
+    final ap = a.pre[i];
+    final bp = b.pre[i];
+    if (ap == bp) continue;
+    final an = int.tryParse(ap);
+    final bn = int.tryParse(bp);
+    if (an != null && bn != null) return an < bn ? -1 : 1;
+    if (an != null) return -1;
+    if (bn != null) return 1;
+    return ap.compareTo(bp);
+  }
+  if (a.pre.length == b.pre.length) return 0;
+  return a.pre.length < b.pre.length ? -1 : 1;
+}
+
+/// Computes which registry entries should be installed or updated.
+///
+/// IDs in [dismissedIds] (explicitly uninstalled by the user) are skipped for
+/// automatic installation until the user installs them manually again.
+RegistrySyncPlan planRegistrySync({
+  required List<RegistryEntryInfo> entries,
+  required Map<String, String> installedVersions,
+  required Set<String> dismissedIds,
+  bool autoInstallMissing = true,
+}) {
+  final toInstall = <RegistryEntryInfo>[];
+  final toUpdate = <RegistryEntryInfo>[];
+  for (final entry in entries) {
+    final installedVersion = installedVersions[entry.id];
+    if (installedVersion == null) {
+      if (autoInstallMissing && !dismissedIds.contains(entry.id)) {
+        toInstall.add(entry);
+      }
+    } else if (compareExtensionVersions(entry.version, installedVersion) > 0) {
+      toUpdate.add(entry);
+    }
+  }
+  return RegistrySyncPlan(toInstall: toInstall, toUpdate: toUpdate);
+}
+
 String _normalizeCapability(String capability) {
   switch (capability) {
     case 'metadata':
@@ -267,6 +380,8 @@ class ExtensionManager {
   final Map<String, String> _startupErrors = {};
   final Map<String, RegistryFetchResult> _registries = {};
   final Map<String, String> _registryErrors = {};
+  final Set<String> _dismissedIds = {};
+  final ValueNotifier<int> revision = ValueNotifier<int>(0);
 
   List<Map<String, dynamic>> _installedRecords = const [];
   List<ExtensionInfo> _extensions = const [];
@@ -279,10 +394,14 @@ class ExtensionManager {
     invoke: (provider, method, args) => callExtension(provider, method, args),
   );
   Future<void> _reconcileTail = Future<void>.value();
+  Future<RegistrySyncSummary>? _activeSync;
   bool _initialized = false;
   bool _disposed = false;
 
+  String get _syncStatePath => '$extensionsDir/registry_sync_state.json';
+
   bool get isInitialized => _initialized;
+  Set<String> get dismissedIds => Set.unmodifiable(_dismissedIds);
   List<ExtensionInfo> get extensions => List.unmodifiable(_extensions);
   ProviderRouter get providerRouter => _providerRouter;
 
@@ -331,6 +450,7 @@ class ExtensionManager {
 
     await Directory(extensionsDir).create(recursive: true);
     await Directory(dataRoot).create(recursive: true);
+    await _loadSyncState();
     _log(
       'info',
       'backend',
@@ -367,27 +487,78 @@ class ExtensionManager {
     _loadErrors.clear();
     _failedKeys.clear();
     await _reconcileSessions(retryFailed: true);
-    _initialized = true;
 
     final enabledInstalled =
         _installedRecords.where((record) => record['enabled'] == true).length;
-    if (_installedRecords.isEmpty ||
-        (enabledInstalled > 0 && _sessions.isEmpty)) {
+    if (enabledInstalled > 0 && _sessions.isEmpty) {
       final details = <String>[
         ..._startupErrors.entries
             .map((entry) => '${entry.key}: ${entry.value}'),
         ..._loadErrors.entries.map((entry) => '${entry.key}: ${entry.value}'),
       ].join('; ');
-      throw Exception(
-        'No extensions could be loaded${details.isEmpty ? '' : ': $details'}',
+      _log(
+        'warn',
+        'backend',
+        'installed extensions failed to load${details.isEmpty ? '' : ': $details'}',
       );
     }
+    _initialized = true;
+    _notifyRevision();
 
     _log(
       'info',
       'backend',
-      'extensions ready: ${_extensions.map((info) => '${info.name}@${info.version}${info.loaded ? '' : '(not loaded)'}').join(', ')}',
+      _extensions.isEmpty
+          ? 'extensions ready: none installed yet (will sync from registry)'
+          : 'extensions ready: ${_extensions.map((info) => '${info.name}@${info.version}${info.loaded ? '' : '(not loaded)'}').join(', ')}',
     );
+  }
+
+  void _notifyRevision() {
+    if (!_disposed) revision.value++;
+  }
+
+  Future<void> _loadSyncState() async {
+    _dismissedIds.clear();
+    try {
+      final file = File(_syncStatePath);
+      if (!file.existsSync()) return;
+      final decoded = jsonDecode(await file.readAsString());
+      if (decoded is Map && decoded['dismissedIds'] is List) {
+        for (final id in decoded['dismissedIds'] as List) {
+          final text = '$id'.trim();
+          if (text.isNotEmpty) _dismissedIds.add(text);
+        }
+      }
+    } catch (error, stack) {
+      _log(
+        'warn',
+        'registry',
+        'could not read registry sync state: ${_cleanError(error)}',
+        error,
+        stack,
+      );
+    }
+  }
+
+  Future<void> _saveSyncState() async {
+    try {
+      final dir = Directory(extensionsDir);
+      if (!dir.existsSync()) await dir.create(recursive: true);
+      final sorted = _dismissedIds.toList()..sort();
+      final payload = jsonEncode({'dismissedIds': sorted});
+      final tmp = File('$_syncStatePath.tmp');
+      await tmp.writeAsString(payload, flush: true);
+      await tmp.rename(_syncStatePath);
+    } catch (error, stack) {
+      _log(
+        'warn',
+        'registry',
+        'could not save registry sync state: ${_cleanError(error)}',
+        error,
+        stack,
+      );
+    }
   }
 
   Future<void> _reloadInstalled() async {
@@ -660,6 +831,7 @@ class ExtensionManager {
     }
     _sessions.clear();
     _sessionKeys.clear();
+    revision.dispose();
   }
 
   /* ------------------------------------------------------------------ */
@@ -695,6 +867,9 @@ class ExtensionManager {
     });
     final name = _installedNameFromOutcome(outcome);
     if (name != null) {
+      if (_dismissedIds.remove(name)) {
+        await _saveSyncState();
+      }
       _startupErrors.remove(name);
       _loadErrors.remove(name);
       _failedKeys.remove(name);
@@ -702,6 +877,7 @@ class ExtensionManager {
     }
     await _reloadInstalled();
     await _reconcileSessions(retryFailed: true);
+    _notifyRevision();
     return name == null ? null : extensionInfo(name);
   }
 
@@ -752,11 +928,15 @@ class ExtensionManager {
     }
     await _reloadInstalled();
     await _reconcileSessions(retryFailed: enabled);
+    _notifyRevision();
     return extensionInfo(name);
   }
 
-  Future<bool> uninstallExtension(String name,
-      {bool deleteData = false}) async {
+  Future<bool> uninstallExtension(
+    String name, {
+    bool deleteData = false,
+    bool recordDismissal = true,
+  }) async {
     _disposeSession(name);
     final raw = _callStateless('ns3_pkg_uninstall', {
       'extensionsDir': extensionsDir,
@@ -766,22 +946,34 @@ class ExtensionManager {
     _loadErrors.remove(name);
     _failedKeys.remove(name);
     _startupErrors.remove(name);
-    if (removed && deleteData) {
-      final dir = Directory('$dataRoot/$name');
-      try {
-        if (dir.existsSync()) await dir.delete(recursive: true);
-      } catch (error, stack) {
-        _log(
-          'warn',
-          'backend',
-          'could not delete data for $name: ${_cleanError(error)}',
-          error,
-          stack,
-        );
-      }
+    if (removed && recordDismissal && _dismissedIds.add(name)) {
+      await _saveSyncState();
     }
     await _reloadInstalled();
     await _reconcileSessions();
+    if (removed) _notifyRevision();
+    if (removed && deleteData) {
+      final safeName = name.trim();
+      final isSafeName = safeName.isNotEmpty &&
+          safeName != '.' &&
+          !safeName.contains('/') &&
+          !safeName.contains('\\') &&
+          !safeName.contains('..');
+      if (isSafeName) {
+        final dir = Directory('$dataRoot/$safeName');
+        try {
+          if (dir.existsSync()) await dir.delete(recursive: true);
+        } catch (error, stack) {
+          _log(
+            'warn',
+            'backend',
+            'could not delete data for $name: ${_cleanError(error)}',
+            error,
+            stack,
+          );
+        }
+      }
+    }
     return removed;
   }
 
@@ -905,6 +1097,7 @@ class ExtensionManager {
     required RegistryEntryInfo entry,
     List<String> publicKeys = const [],
     String minTrust = 'checksum',
+    bool clearDismissed = true,
   }) async {
     final raw = await _callStatelessIsolate('ns3_registry_install', {
       'extensionsDir': extensionsDir,
@@ -915,13 +1108,133 @@ class ExtensionManager {
     });
     final outcome = Map<String, dynamic>.from(raw as Map);
     final name = _installedNameFromOutcome(outcome) ?? entry.id;
+    if (clearDismissed && _dismissedIds.remove(name)) {
+      await _saveSyncState();
+    }
     _startupErrors.remove(name);
     _loadErrors.remove(name);
     _failedKeys.remove(name);
     _disposeSession(name);
     await _reloadInstalled();
     await _reconcileSessions(retryFailed: true);
+    _notifyRevision();
     return extensionInfo(name);
+  }
+
+  /// Fetches [url], installs missing non-dismissed extensions, and updates any
+  /// installed extension with a newer semver published in the registry.
+  ///
+  /// Safe to run on first boot and in the background on subsequent launches:
+  /// network errors or a single broken package never throw or block others.
+  Future<RegistrySyncSummary> syncDefaultRegistry({
+    String url = kDefaultExtensionRegistryUrl,
+    bool autoInstallMissing = true,
+    void Function(String status)? onStatus,
+  }) {
+    final inflight = _activeSync;
+    if (inflight != null) return inflight;
+    final future = _doSyncDefaultRegistry(
+      url: url,
+      autoInstallMissing: autoInstallMissing,
+      onStatus: onStatus,
+    );
+    _activeSync = future;
+    future.whenComplete(() {
+      if (identical(_activeSync, future)) _activeSync = null;
+    });
+    return future;
+  }
+
+  Future<RegistrySyncSummary> _doSyncDefaultRegistry({
+    required String url,
+    required bool autoInstallMissing,
+    void Function(String status)? onStatus,
+  }) async {
+    if (_disposed) return RegistrySyncSummary(url: url);
+    onStatus?.call('Checking extension registry…');
+    RegistryFetchResult fetched;
+    try {
+      fetched = await refreshRegistry(url);
+    } catch (error, stack) {
+      final msg = _cleanError(error);
+      _registryErrors[url] = msg;
+      _log('warn', 'registry', 'default registry sync failed: $msg', error, stack);
+      return RegistrySyncSummary(url: url, registryError: msg);
+    }
+
+    if (_disposed) return RegistrySyncSummary(url: url, registry: fetched);
+    final installedVersions = <String, String>{
+      for (final info in _extensions) info.name: info.version,
+    };
+    final plan = planRegistrySync(
+      entries: fetched.entries,
+      installedVersions: installedVersions,
+      dismissedIds: _dismissedIds,
+      autoInstallMissing: autoInstallMissing,
+    );
+    final skippedDismissed = <String>[
+      for (final entry in fetched.entries)
+        if (!installedVersions.containsKey(entry.id) &&
+            _dismissedIds.contains(entry.id))
+          entry.id,
+    ];
+
+    final installed = <String>[];
+    final updated = <String>[];
+    final errors = <String, String>{};
+
+    for (final entry in plan.toInstall) {
+      if (_disposed) break;
+      onStatus?.call('Installing ${entry.displayName}…');
+      try {
+        await installFromRegistry(
+          registryUrl: url,
+          entry: entry,
+          minTrust: 'checksum',
+          clearDismissed: false,
+        );
+        installed.add(entry.id);
+      } catch (error, stack) {
+        final msg = _cleanError(error);
+        errors[entry.id] = msg;
+        _log('error', 'registry', 'auto-install ${entry.id} failed: $msg', error, stack);
+      }
+    }
+
+    for (final entry in plan.toUpdate) {
+      if (_disposed) break;
+      onStatus?.call('Updating ${entry.displayName}…');
+      try {
+        await installFromRegistry(
+          registryUrl: url,
+          entry: entry,
+          minTrust: 'checksum',
+          clearDismissed: false,
+        );
+        updated.add(entry.id);
+      } catch (error, stack) {
+        final msg = _cleanError(error);
+        errors[entry.id] = msg;
+        _log('error', 'registry', 'auto-update ${entry.id} failed: $msg', error, stack);
+      }
+    }
+
+    if (installed.isNotEmpty || updated.isNotEmpty || errors.isNotEmpty) {
+      _log(
+        'info',
+        'registry',
+        'sync done (installed=${installed.length}, updated=${updated.length}, '
+            'skipped=${skippedDismissed.length}, errors=${errors.length})',
+      );
+    }
+    return RegistrySyncSummary(
+      url: url,
+      registry: fetched,
+      installed: installed,
+      updated: updated,
+      skippedDismissed: skippedDismissed,
+      errors: errors,
+    );
   }
 
   /// Registry entries for extensions that are installed and have a newer
@@ -948,29 +1261,8 @@ class ExtensionManager {
     return updates;
   }
 
-  int _compareVersions(String left, String right) {
-    List<int> parse(String text) {
-      final core = text.trim().replaceFirst(RegExp(r'^v'), '').split('+').first;
-      final parts = core.split(RegExp(r'[.-]'));
-      final numbers = <int>[];
-      for (final part in parts) {
-        final value = int.tryParse(part);
-        if (value == null) break;
-        numbers.add(value);
-      }
-      while (numbers.length < 3) {
-        numbers.add(0);
-      }
-      return numbers;
-    }
-
-    final a = parse(left);
-    final b = parse(right);
-    for (var i = 0; i < 3; i++) {
-      if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
-    }
-    return 0;
-  }
+  int _compareVersions(String left, String right) =>
+      compareExtensionVersions(left, right);
 
   /* ------------------------------------------------------------------ */
   /* Legacy single-extension surface                                     */
@@ -1072,9 +1364,11 @@ class ExtensionManager {
       if (resultPtr == nullptr) {
         return '{"ok":false,"error":"native call $symbol returned null"}';
       }
-      final output = resultPtr.toDartString();
-      free(resultPtr);
-      return output;
+      try {
+        return resultPtr.toDartString();
+      } finally {
+        free(resultPtr);
+      }
     });
     final envelope = jsonDecode(text) as Map<String, dynamic>;
     if (envelope['ok'] != true) {
@@ -1137,8 +1431,10 @@ String _statelessEnvelopeInIsolate(
     if (resultPtr == nullptr) {
       return '{"ok":false,"error":"native call $symbol returned null"}';
     }
-    final output = resultPtr.toDartString();
-    free(resultPtr);
-    return output;
+    try {
+      return resultPtr.toDartString();
+    } finally {
+      free(resultPtr);
+    }
   });
 }

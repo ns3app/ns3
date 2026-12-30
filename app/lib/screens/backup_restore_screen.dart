@@ -26,6 +26,7 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
   List<BackupFileInfo> _backups = const [];
   bool _loading = true;
   bool _busy = false;
+  int _loadSeq = 0;
 
   @override
   void initState() {
@@ -34,16 +35,17 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
   }
 
   Future<void> _reload() async {
+    final seq = ++_loadSeq;
     if (mounted) setState(() => _loading = true);
     try {
       final items = await _service.listBackups();
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _backups = items;
         _loading = false;
       });
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() => _loading = false);
       _toast('Could not load backups: ${_backupError(error)}');
     }
@@ -87,12 +89,16 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
           actions: [
             TextButton(
               onPressed: () async {
-                final text = await File(summary.path).readAsString();
-                await Clipboard.setData(ClipboardData(text: text));
-                if (dialogContext.mounted) {
-                  Navigator.pop(dialogContext);
+                try {
+                  final text = await File(summary.path).readAsString();
+                  await Clipboard.setData(ClipboardData(text: text));
+                  if (dialogContext.mounted) {
+                    Navigator.pop(dialogContext);
+                  }
+                  _toast('Backup JSON copied to clipboard');
+                } catch (error) {
+                  _toast('Could not copy backup: ${_backupError(error)}');
                 }
-                _toast('Backup JSON copied to clipboard');
               },
               child: const Text('Copy JSON'),
             ),
@@ -411,6 +417,7 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                     '${info.createdAtLabel} • ${formatBytes(info.bytes)}',
                   ),
                   trailing: PopupMenuButton<String>(
+                    enabled: !_busy,
                     onSelected: (action) async {
                       if (action == 'copy') {
                         await _copyBackup(info);

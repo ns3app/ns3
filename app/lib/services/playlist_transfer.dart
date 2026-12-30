@@ -97,10 +97,12 @@ class PlaylistTransferService {
 
   String _m3uLocation(Track track) {
     final path = track.filePath.trim();
-    if (path.isNotEmpty) return path.replaceAll('\n', '');
+    if (path.isNotEmpty) return path.replaceAll(RegExp(r'[\r\n]+'), '');
     if (track.id.startsWith('local:')) {
       final raw = track.id.substring('local:'.length);
-      if (raw.startsWith('file://') || raw.startsWith('/')) return raw;
+      if (raw.startsWith('file://') || raw.startsWith('/')) {
+        return raw.replaceAll(RegExp(r'[\r\n]+'), '');
+      }
     }
     final source = Uri.encodeComponent(track.source);
     final id = Uri.encodeComponent(track.id);
@@ -408,10 +410,20 @@ class PlaylistTransferService {
     final directoryPath = '$baseDir${Platform.pathSeparator}exports'
         '${Platform.pathSeparator}playlists';
     await Directory(directoryPath).create(recursive: true);
-    final safeName =
-        (playlist.name.trim().isEmpty ? 'playlist' : playlist.name.trim())
-            .replaceAll(RegExp(r'[^A-Za-z0-9._ -]+'), '_')
-            .replaceAll(RegExp(r'\s+'), '_');
+    final rawName =
+        playlist.name.trim().isEmpty ? 'playlist' : playlist.name.trim();
+    var hash = 0x811c9dc5;
+    for (final unit in utf8.encode(rawName)) {
+      hash = ((hash ^ unit) * 0x01000193) & 0xFFFFFFFF;
+    }
+    final cleaned = rawName
+        .replaceAll(RegExp(r'[^A-Za-z0-9._ -]+'), '_')
+        .replaceAll(RegExp(r'\s+'), '_')
+        .replaceFirst(RegExp(r'^\.+'), '');
+    final baseName = cleaned.isEmpty ? 'playlist' : cleaned;
+    final prefix =
+        baseName.length > 48 ? baseName.substring(0, 48) : baseName;
+    final safeName = '${prefix}_${hash.toRadixString(16).padLeft(8, '0')}';
     final results = <PlaylistExportResult>[];
     if (json) {
       final content = encodeJson(playlist);
@@ -459,14 +471,17 @@ class PlaylistTransferService {
       '$baseDir${Platform.pathSeparator}exports${Platform.pathSeparator}playlists',
     );
     if (!await dir.exists()) return const [];
-    final files = <File>[];
+    final entries = <({File file, DateTime modified})>[];
     await for (final entity in dir.list()) {
       if (entity is File &&
           (entity.path.endsWith('.json') || entity.path.endsWith('.m3u8'))) {
-        files.add(entity);
+        try {
+          final stat = await entity.stat();
+          entries.add((file: entity, modified: stat.modified));
+        } catch (_) {}
       }
     }
-    files.sort((a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()));
-    return files;
+    entries.sort((a, b) => b.modified.compareTo(a.modified));
+    return entries.map((e) => e.file).toList();
   }
 }

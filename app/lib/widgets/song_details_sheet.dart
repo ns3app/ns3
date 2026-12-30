@@ -9,6 +9,7 @@ import '../services/local_library_service.dart';
 import '../services/lyrics_service.dart';
 import '../services/metadata_service.dart';
 import '../services/player_controller.dart';
+import '../services/provider_guard.dart';
 import '../services/song_cache.dart';
 import '../screens/library_tools_screens.dart';
 import 'cover_art.dart';
@@ -93,12 +94,15 @@ class _SongDetailsSheetState extends State<_SongDetailsSheet> {
     _loadCacheInfo();
   }
 
+  int _cacheInfoSeq = 0;
+
   Future<void> _loadCacheInfo() async {
+    final seq = ++_cacheInfoSeq;
     final info = await SongCacheManager.instance.trackInfo(
       _track.id,
       source: _track.source,
     );
-    if (!mounted) return;
+    if (!mounted || seq != _cacheInfoSeq) return;
     setState(() => _cacheInfo = info);
   }
 
@@ -201,17 +205,22 @@ class _SongDetailsSheetState extends State<_SongDetailsSheet> {
     final stat = store.statOf(track.id);
     final playlists = store.playlistsContaining(track.id);
     final liked = store.isLiked(track.id);
-    final downloadEntry = track.id.startsWith('local:')
+    final onlineOnly = isOnlineOnlySource(track.source);
+    final downloadEntry = track.id.startsWith('local:') || onlineOnly
         ? null
         : DownloadsManager.instance.entryForTrack(track);
     final offlineStatus = track.id.startsWith('local:')
         ? 'Device file (always offline)'
-        : downloadStatusLabel(downloadEntry);
+        : onlineOnly
+            ? 'Online streaming only — no offline download'
+            : downloadStatusLabel(downloadEntry, source: track.source);
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
 
     final String cacheStatus;
-    if (_cacheInfo.cached) {
+    if (onlineOnly) {
+      cacheStatus = 'Not cached (online streaming only)';
+    } else if (_cacheInfo.cached) {
       cacheStatus = 'Fully cached (${formatBytes(_cacheInfo.bytes)}'
           '${_cacheInfo.isHls ? ', ${_cacheInfo.segments} segs' : ''})';
     } else if (_cacheInfo.caching) {
@@ -434,12 +443,16 @@ class _SongDetailsSheetState extends State<_SongDetailsSheet> {
                         ? 'Offline download'
                         : (player.playingFromCache
                             ? 'Local device cache'
-                            : 'Remote HTTPS stream'))
-                    : (downloadEntry?.isCompleted == true
-                        ? 'Downloaded offline'
-                        : (_cacheInfo.cached
-                            ? 'Cached on device'
-                            : 'Not loaded')),
+                            : (onlineOnly && player.usingNativeDrm
+                                ? 'Online DRM stream'
+                                : 'Remote HTTPS stream')))
+                    : onlineOnly
+                        ? 'Online streaming only'
+                        : (downloadEntry?.isCompleted == true
+                            ? 'Downloaded offline'
+                            : (_cacheInfo.cached
+                                ? 'Cached on device'
+                                : 'Not loaded')),
               ),
               _DetailRow('Cache status', cacheStatus),
               if (streamInfo != null) ...[
@@ -477,9 +490,20 @@ class _SongDetailsSheetState extends State<_SongDetailsSheet> {
           ),
           const SizedBox(height: 12),
           _SectionCard(
-            title: 'Offline download',
+            title: onlineOnly ? 'Online streaming' : 'Offline download',
             rows: [
-              _DetailRow('Status', offlineStatus),
+              if (onlineOnly) ...[
+                _DetailRow('Mode', 'Online streaming only'),
+                _DetailRow(
+                  'Offline downloads',
+                  'Not available for Apple Music tracks',
+                ),
+                _DetailRow(
+                  'Disk cache',
+                  'Disabled — audio is streamed on demand only',
+                ),
+              ] else
+                _DetailRow('Status', offlineStatus),
               if (downloadEntry != null) ...[
                 _DetailRow(
                   'Quality',
@@ -562,7 +586,7 @@ class _SongDetailsSheetState extends State<_SongDetailsSheet> {
                 icon: const Icon(Icons.auto_awesome_rounded, size: 18),
                 label: Text(_enriching ? 'Enriching…' : 'Enrich metadata'),
               ),
-              if (!track.id.startsWith('local:'))
+              if (!track.id.startsWith('local:') && !onlineOnly)
                 FilledButton.tonalIcon(
                   onPressed: () => handleTrackDownloadAction(context, track),
                   icon: Icon(downloadActionIcon(downloadEntry), size: 18),

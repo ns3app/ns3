@@ -64,6 +64,14 @@ pub fn install(ctx: &Ctx<'_>, env: Arc<Env>) -> rquickjs::Result<()> {
             Function::new(
                 ctx.clone(),
                 move |op: String, key: String, value: Option<String>| -> Option<String> {
+                    if !env.manifest.permissions.storage {
+                        log_line(
+                            &env,
+                            "warn",
+                            "storage access denied: extension does not have 'storage' permission",
+                        );
+                        return None;
+                    }
                     match op.as_str() {
                         "get" => lock(&env.storage).get(&key).map(Value::to_string),
                         "set" => {
@@ -222,13 +230,17 @@ fn send_once(
     request.send()
 }
 
-fn send_with_proxy(
+pub(crate) fn send_with_proxy(
     env: &Env,
     method: &reqwest::Method,
     url: &str,
     headers: &[(String, String)],
     body: Option<&str>,
 ) -> Result<reqwest::blocking::Response> {
+    let is_idempotent = matches!(
+        *method,
+        reqwest::Method::GET | reqwest::Method::HEAD | reqwest::Method::OPTIONS
+    );
     let routing = crate::proxy::prepare_routing();
     match routing.mode {
         crate::proxy::ProxyMode::Off => Ok(send_once(
@@ -253,8 +265,14 @@ fn send_with_proxy(
             let client = env.proxied_client(&routing.custom_url)?;
             match send_once(&client, method, url, headers, body, Duration::from_secs(15)) {
                 Ok(resp) => Ok(resp),
-                Err(err) if routing.direct_fallback => {
-                    crate::proxy::mark_proxy_failed(&routing.custom_url, &err.to_string());
+                Err(err) if routing.direct_fallback && is_idempotent => {
+                    crate::proxy::mark_proxy_failed(
+                        &routing.custom_url,
+                        &err.to_string().replace(
+                            &routing.custom_url,
+                            &crate::proxy::redact_proxy_url(&routing.custom_url),
+                        ),
+                    );
                     Ok(send_once(
                         &env.client,
                         method,
@@ -264,7 +282,14 @@ fn send_with_proxy(
                         Duration::from_secs(30),
                     )?)
                 }
-                Err(err) => Err(err.into()),
+                Err(err) => {
+                    let safe = err.to_string().replace(
+                        &routing.custom_url,
+                        &crate::proxy::redact_proxy_url(&routing.custom_url),
+                    );
+                    crate::proxy::mark_proxy_failed(&routing.custom_url, &safe);
+                    Err(Ns3Error::new(format!("proxied request failed: {safe}")))
+                }
             }
         }
         crate::proxy::ProxyMode::Free => {
@@ -288,11 +313,14 @@ fn send_with_proxy(
                                 "proxy auth required (HTTP 407)",
                             );
                             last_err = Some(Ns3Error::new("proxy returned HTTP 407"));
-                            continue;
+                            if is_idempotent {
+                                continue;
+                            }
+                            return Ok(resp);
                         }
-                        // On 403/429 (common geo-block / rate-limit), try one more
-                        // proxy when available; keep the original response if retry fails.
-                        if (code == 403 || code == 429) && idx + 1 < total {
+                        // On 403/429 (common geo-block / rate-limit), retry
+                        // only idempotent requests when another proxy exists.
+                        if is_idempotent && (code == 403 || code == 429) && idx + 1 < total {
                             fallback_resp = Some(resp);
                             continue;
                         }
@@ -300,15 +328,22 @@ fn send_with_proxy(
                         return Ok(resp);
                     }
                     Err(err) => {
-                        crate::proxy::mark_proxy_failed(&candidate.url, &err.to_string());
-                        last_err = Some(err.into());
+                        let safe = err.to_string().replace(
+                            &candidate.url,
+                            &crate::proxy::redact_proxy_url(&candidate.url),
+                        );
+                        crate::proxy::mark_proxy_failed(&candidate.url, &safe);
+                        last_err = Some(Ns3Error::new(format!("proxied request failed: {safe}")));
+                        if !is_idempotent {
+                            break;
+                        }
                     }
                 }
             }
             if let Some(resp) = fallback_resp {
                 return Ok(resp);
             }
-            if routing.direct_fallback {
+            if routing.direct_fallback && is_idempotent {
                 return Ok(send_once(
                     &env.client,
                     method,
@@ -326,6 +361,10 @@ fn send_with_proxy(
         }
     }
 }
+
+const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FILE_READ_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
 
 fn http_request(
     env: &Env,
@@ -349,7 +388,16 @@ fn http_request(
     validate_redirect_response(env, url, &response)?;
     let status = response.status();
     let response_headers = response.headers().clone();
-    let text = response.text()?;
+    let mut raw_body = Vec::new();
+    response
+        .take(MAX_HTTP_BODY_BYTES as u64 + 1)
+        .read_to_end(&mut raw_body)?;
+    if raw_body.len() > MAX_HTTP_BODY_BYTES {
+        return Err(Ns3Error::new(format!(
+            "HTTP response exceeds {MAX_HTTP_BODY_BYTES} byte limit"
+        )));
+    }
+    let text = String::from_utf8_lossy(&raw_body).into_owned();
 
     let mut header_map = Map::new();
     for (name, value) in response_headers.iter() {
@@ -384,7 +432,7 @@ fn http_request(
 /// converted to an HTTP URI (for example `file:///...`). Reject any redirect
 /// response that survives to this point so non-HTTP schemes and disallowed
 /// hosts can never be silently returned to an extension.
-fn validate_redirect_response(
+pub(crate) fn validate_redirect_response(
     env: &Env,
     base_url: &str,
     response: &reqwest::blocking::Response,
@@ -421,7 +469,7 @@ fn validate_redirect_response(
     )))
 }
 
-fn check_domain(env: &Env, url: &str) -> Result<()> {
+pub(crate) fn check_domain(env: &Env, url: &str) -> Result<()> {
     let parsed = reqwest::Url::parse(url)
         .map_err(|error| Ns3Error::new(format!("invalid URL {url}: {error}")))?;
     match parsed.scheme() {
@@ -467,7 +515,19 @@ fn file_op<'js>(
         }
         "read" => {
             let path = env.resolve_path(path)?;
-            Ok(json!({ "data": fs::read_to_string(path)? }))
+            let mut file = fs::File::open(path)?;
+            let mut bytes = Vec::new();
+            std::io::Read::by_ref(&mut file)
+                .take(MAX_FILE_READ_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > MAX_FILE_READ_BYTES {
+                return Err(Ns3Error::new(format!(
+                    "file exceeds {MAX_FILE_READ_BYTES} byte read limit"
+                )));
+            }
+            let text = String::from_utf8(bytes)
+                .map_err(|_| Ns3Error::new("file is not valid UTF-8"))?;
+            Ok(json!({ "data": text }))
         }
         "write" => {
             let path = env.resolve_path(path)?;
@@ -494,15 +554,22 @@ fn file_op<'js>(
             check_domain(env, url)?;
 
             let target = env.resolve_path(path)?;
-            let mut request = env.client.get(url);
-            if let Some(headers) = options.get("headers").and_then(Value::as_object) {
-                for (key, value) in headers {
-                    if let Some(text) = value.as_str() {
-                        request = request.header(key, text);
-                    }
-                }
-            }
-            let mut response = request.send()?;
+            let dl_headers: Vec<(String, String)> = options
+                .get("headers")
+                .and_then(Value::as_object)
+                .map(|map| {
+                    map.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut response = send_with_proxy(
+                env,
+                &reqwest::Method::GET,
+                url,
+                &dl_headers,
+                None,
+            )?;
             validate_redirect_response(env, url, &response)?;
             let status = response.status();
             if !status.is_success() {
@@ -626,11 +693,20 @@ fn debug_enabled(env: &Env) -> bool {
 }
 
 fn log_line(env: &Env, level: &str, message: &str) {
+    let bounded_msg = if message.len() > MAX_LOG_LINE_BYTES {
+        let mut end = MAX_LOG_LINE_BYTES;
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}... [truncated]", &message[..end])
+    } else {
+        message.to_string()
+    };
     if debug_enabled(env) || level == "warn" || level == "error" {
-        eprintln!("[{}] [{}] {}", env.manifest.name, level, message);
+        eprintln!("[{}] [{}] {}", env.manifest.name, level, bounded_msg);
     }
     let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-    let line = format!("{stamp} {level}: {message}\n");
+    let line = format!("{stamp} {level}: {bounded_msg}\n");
     let path = env.data_dir.join("ns3.log");
     // Keep the extension log bounded so it can never grow without limit.
     if let Ok(metadata) = fs::metadata(&path) {

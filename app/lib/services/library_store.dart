@@ -86,6 +86,8 @@ class LibraryStore extends ChangeNotifier {
       List<String>.of(LyricsService.defaultProviderIds);
   bool _lyricsPreferBestFormat = true;
   bool _loaded = false;
+  Future<void> _saveTail = Future<void>.value();
+  Future<void> _homeSaveTail = Future<void>.value();
 
   List<Track> get liked => List.unmodifiable(_liked);
   List<Track> get recent => List.unmodifiable(_recent);
@@ -192,7 +194,7 @@ class LibraryStore extends ChangeNotifier {
     );
     return [
       for (final p in parts)
-        if (p.trim().length >= 2) p.trim(),
+        if (p.trim().isNotEmpty) p.trim(),
     ];
   }
 
@@ -619,14 +621,19 @@ class LibraryStore extends ChangeNotifier {
     }
   }
 
-  Future<void> saveHomeCache(HomeFeed feed) async {
-    try {
-      final base = await _dataDir();
-      final tmp = File('$base/home_cache.json.tmp');
-      final target = File('$base/home_cache.json');
-      await tmp.writeAsString(jsonEncode(feed.toJson()), flush: true);
-      await tmp.rename(target.path);
-    } catch (_) {}
+  Future<void> saveHomeCache(HomeFeed feed) {
+    final payload = jsonEncode(feed.toJson());
+    final op = _homeSaveTail.then((_) async {
+      try {
+        final base = await _dataDir();
+        final tmp = File('$base/home_cache.json.tmp');
+        final target = File('$base/home_cache.json');
+        await tmp.writeAsString(payload, flush: true);
+        await tmp.rename(target.path);
+      } catch (_) {}
+    });
+    _homeSaveTail = op.catchError((_) {});
+    return op;
   }
 
   void _bumpArtistAffinity(String artists, int weight) {
@@ -696,22 +703,26 @@ class LibraryStore extends ChangeNotifier {
     await _save();
   }
 
-  Future<void> _save() async {
-    try {
-      final base = await _dataDir();
-      final target = File('$base/library.json');
-      final tmp = File('$base/library.json.tmp');
-      final payload = jsonEncode(_toJson());
-      await tmp.writeAsString(payload, flush: true);
-      await tmp.rename(target.path);
-    } catch (error, stack) {
-      AppLog.instance.warn(
-        'library',
-        'failed to save library.json',
-        error: error,
-        stack: stack,
-      );
-    }
+  Future<void> _save() {
+    final payload = jsonEncode(_toJson());
+    final op = _saveTail.then((_) async {
+      try {
+        final base = await _dataDir();
+        final target = File('$base/library.json');
+        final tmp = File('$base/library.json.tmp');
+        await tmp.writeAsString(payload, flush: true);
+        await tmp.rename(target.path);
+      } catch (error, stack) {
+        AppLog.instance.warn(
+          'library',
+          'failed to save library.json',
+          error: error,
+          stack: stack,
+        );
+      }
+    });
+    _saveTail = op.catchError((_) {});
+    return op;
   }
 
   /// Merge enriched metadata into every persisted copy of [track] (liked,
@@ -776,6 +787,7 @@ class LibraryStore extends ChangeNotifier {
   /* -------------------------------- Likes --------------------------------- */
 
   Future<void> toggleLike(Track track) async {
+    if (track.id.isEmpty) return;
     final index = _liked.indexWhere((entry) => entry.id == track.id);
     if (index >= 0) {
       _liked.removeAt(index);
@@ -792,6 +804,7 @@ class LibraryStore extends ChangeNotifier {
 
   /// Mark or unmark a song as "Not interested" so it stays out of Home & radio.
   Future<bool> toggleNotInterested(Track track) async {
+    if (track.id.isEmpty) return false;
     final added = _dislikedIds.add(track.id);
     if (added) {
       _liked.removeWhere((entry) => entry.id == track.id);
@@ -867,6 +880,7 @@ class LibraryStore extends ChangeNotifier {
   /* -------------------------------- Recent -------------------------------- */
 
   Future<void> addRecent(Track track) async {
+    if (track.id.isEmpty) return;
     _recent.removeWhere((entry) => entry.id == track.id);
     _recent.insert(0, track);
     if (_recent.length > _maxRecent) {

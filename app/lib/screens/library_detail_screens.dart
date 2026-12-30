@@ -7,9 +7,11 @@ import '../models.dart';
 import '../paths.dart';
 import '../play.dart';
 import '../routes/card_zoom_route.dart';
+import '../routes/page_transitions.dart';
 import '../services/library_store.dart';
 import '../services/local_library_service.dart';
 import '../services/player_controller.dart';
+import '../services/provider_guard.dart';
 import '../widgets/common.dart';
 import '../widgets/cover_art.dart';
 import '../widgets/download_actions.dart';
@@ -78,7 +80,9 @@ class _PlayShuffleBar extends StatelessWidget {
               ),
             ),
           ),
-          if (tracks.any((track) => !track.id.startsWith('local:'))) ...[
+          if (tracks.any((track) =>
+              !track.id.startsWith('local:') &&
+              !isOnlineOnlySource(track.source))) ...[
             const SizedBox(width: 8),
             IconButton.filledTonal(
               tooltip: 'Download all',
@@ -323,90 +327,97 @@ class _LibraryAlbumsScreenState extends State<LibraryAlbumsScreen>
 
                   final rows = <Widget>[
                     for (final item in saved)
-                      CardZoomRow(
-                        radius: 10,
-                        builder: (context, artKey) => ListTile(
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 4,
-                          ),
-                          leading: CoverArt(
-                            key: artKey,
-                            url: item.coverUrl,
-                            size: 52,
-                            radius: 10,
-                            fallback: Icons.album_rounded,
-                          ),
-                          title: Text(
-                            item.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontWeight: FontWeight.w700),
-                          ),
-                          subtitle: Text(
-                            item.artists.isNotEmpty
-                                ? item.artists
-                                : 'Saved album',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          trailing: Icon(
-                            Icons.chevron_right_rounded,
-                            color: scheme.onSurfaceVariant,
-                          ),
-                          onTap: () => pushCardPage<void>(
-                            context,
-                            (_) => CollectionScreen(
+                      ListTile(
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 4,
+                        ),
+                        leading: HeroCoverArt(
+                          heroTag:
+                              'ns3-col-lib-album-${item.source}-${item.id}',
+                          heroCardRadius: 10,
+                          url: item.coverUrl,
+                          size: 52,
+                          radius: 10,
+                          fallback: Icons.album_rounded,
+                        ),
+                        title: Text(
+                          item.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                        subtitle: Text(
+                          item.artists.isNotEmpty
+                              ? item.artists
+                              : 'Saved album',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: Icon(
+                          Icons.chevron_right_rounded,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                        onTap: () => Navigator.of(context).push(
+                          SteadyPageRoute<void>(
+                            builder: (_) => CollectionScreen(
                               backend: widget.backend,
                               kind: 'album',
                               id: item.id,
                               title: item.name,
                               source: item.source,
+                              initialCoverUrl: item.coverUrl,
+                              initialArtist: item.artists,
+                              heroTag:
+                                  'ns3-col-lib-album-${item.source}-${item.id}',
+                              heroCardRadius: 10,
                             ),
                           ),
                         ),
                       ),
                     for (final alb in derived)
-                      CardZoomRow(
-                        radius: 10,
-                        builder: (context, artKey) => ListTile(
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 4,
-                          ),
-                          leading: CoverArt(
-                            key: artKey,
-                            url: alb.coverUrl,
-                            size: 52,
-                            radius: 10,
-                            fallback: Icons.album_rounded,
-                          ),
-                          title: Text(
-                            alb.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontWeight: FontWeight.w700),
-                          ),
-                          subtitle: Text(
-                            [
-                              if (alb.artists.isNotEmpty) alb.artists,
-                              '${alb.tracks.length} ${alb.tracks.length == 1 ? 'song' : 'songs'}',
-                            ].join(' • '),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          trailing: Icon(
-                            Icons.chevron_right_rounded,
-                            color: scheme.onSurfaceVariant,
-                          ),
-                          onTap: () => pushCardPage<void>(
-                            context,
-                            (_) => LocalTracksScreen(
+                      ListTile(
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 4,
+                        ),
+                        leading: HeroCoverArt(
+                          heroTag: 'ns3-local-album-${alb.name}-${alb.artists}',
+                          heroCardRadius: 10,
+                          url: alb.coverUrl,
+                          size: 52,
+                          radius: 10,
+                          fallback: Icons.album_rounded,
+                        ),
+                        title: Text(
+                          alb.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                        subtitle: Text(
+                          [
+                            if (alb.artists.isNotEmpty) alb.artists,
+                            '${alb.tracks.length} ${alb.tracks.length == 1 ? 'song' : 'songs'}',
+                          ].join(' • '),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: Icon(
+                          Icons.chevron_right_rounded,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                        onTap: () => Navigator.of(context).push(
+                          SteadyPageRoute<void>(
+                            builder: (_) => LocalTracksScreen(
                               title: alb.name,
                               subtitle: alb.artists,
                               coverUrl: alb.coverUrl,
                               tracks: alb.tracks,
                               circularArt: false,
+                              heroTag:
+                                  'ns3-local-album-${alb.name}-${alb.artists}',
+                              heroCardRadius: 10,
                             ),
                           ),
                         ),
@@ -628,45 +639,49 @@ class _LibraryPlaylistsScreenState extends State<LibraryPlaylistsScreen>
                         ),
                       ),
                     for (final item in saved)
-                      CardZoomRow(
-                        radius: 10,
-                        builder: (context, artKey) => ListTile(
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 4,
-                          ),
-                          leading: CoverArt(
-                            key: artKey,
-                            url: item.coverUrl,
-                            size: 52,
-                            radius: 10,
-                            fallback: Icons.queue_music_rounded,
-                          ),
-                          title: Text(
-                            item.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontWeight: FontWeight.w700),
-                          ),
-                          subtitle: Text(
-                            item.artists.isNotEmpty
-                                ? item.artists
-                                : 'Saved playlist',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          trailing: Icon(
-                            Icons.chevron_right_rounded,
-                            color: scheme.onSurfaceVariant,
-                          ),
-                          onTap: () => pushCardPage<void>(
-                            context,
-                            (_) => CollectionScreen(
+                      ListTile(
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 4,
+                        ),
+                        leading: HeroCoverArt(
+                          heroTag: 'ns3-col-lib-pl-${item.source}-${item.id}',
+                          heroCardRadius: 10,
+                          url: item.coverUrl,
+                          size: 52,
+                          radius: 10,
+                          fallback: Icons.queue_music_rounded,
+                        ),
+                        title: Text(
+                          item.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                        subtitle: Text(
+                          item.artists.isNotEmpty
+                              ? item.artists
+                              : 'Saved playlist',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: Icon(
+                          Icons.chevron_right_rounded,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                        onTap: () => Navigator.of(context).push(
+                          SteadyPageRoute<void>(
+                            builder: (_) => CollectionScreen(
                               backend: widget.backend,
                               kind: 'playlist',
                               id: item.id,
                               title: item.name,
                               source: item.source,
+                              initialCoverUrl: item.coverUrl,
+                              initialArtist: item.artists,
+                              heroTag:
+                                  'ns3-col-lib-pl-${item.source}-${item.id}',
+                              heroCardRadius: 10,
                             ),
                           ),
                         ),
@@ -813,6 +828,7 @@ class _DeviceFilesScreenState extends State<DeviceFilesScreen> {
     bool notify = false,
     bool showBusy = true,
   }) async {
+    if (_scanning) return;
     var granted = await hasAudioPermission();
     if (!granted && askPermission) {
       granted = await requestAudioPermission();
@@ -1379,6 +1395,8 @@ class LocalTracksScreen extends StatefulWidget {
   final String coverUrl;
   final List<Track> tracks;
   final bool circularArt;
+  final String? heroTag;
+  final double heroCardRadius;
 
   const LocalTracksScreen({
     super.key,
@@ -1387,6 +1405,8 @@ class LocalTracksScreen extends StatefulWidget {
     this.coverUrl = '',
     required this.tracks,
     this.circularArt = false,
+    this.heroTag,
+    this.heroCardRadius = 10,
   });
 
   @override
@@ -1426,7 +1446,11 @@ class _LocalTracksScreenState extends State<LocalTracksScreen>
                         padding: const EdgeInsets.fromLTRB(24, 14, 24, 8),
                         child: Column(
                           children: [
-                            CoverArt(
+                            HeroCoverArt(
+                              heroTag: widget.heroTag,
+                              heroCardRadius: widget.heroCardRadius,
+                              heroHeaderRadius: widget.circularArt ? 82 : 18,
+                              isHeader: true,
                               url: widget.coverUrl,
                               size: 164,
                               radius: widget.circularArt ? 82 : 18,

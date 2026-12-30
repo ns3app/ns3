@@ -273,7 +273,8 @@ class _LiveLyricsViewState extends State<LiveLyricsView>
       _clock
         ..reset()
         ..start();
-      if ((pos - _positionMs.value).abs() > 250 || pos > _positionMs.value) {
+      if (pos != _positionMs.value) {
+        _lastTickNotifyMs = pos;
         _positionMs.value = pos;
       }
       if (!_clockTicker.isActive) _clockTicker.start();
@@ -351,7 +352,7 @@ class _LiveLyricsViewState extends State<LiveLyricsView>
     _clock
       ..reset()
       ..start();
-    if ((ms - _positionMs.value).abs() > 250 || ms > _positionMs.value) {
+    if (ms != _positionMs.value) {
       _lastTickNotifyMs = ms;
       _positionMs.value = ms;
     }
@@ -559,14 +560,18 @@ class _LiveLyricsViewState extends State<LiveLyricsView>
   }
 
   Future<void> _loadForTrack(Track track) async {
-    _loadedTrackKey = _identityFor(track);
+    final requestedKey = _identityFor(track);
+    _loadedTrackKey = requestedKey;
     _seekPendingMs = null;
     _seekClock.stop();
     _resumeScrollTimer?.cancel();
     _lastTickNotifyMs = -1;
-    if (_scroll.hasClients && _scroll.offset != 0.0) {
-      _scroll.jumpTo(0.0);
-    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _loadedTrackKey != requestedKey) return;
+      if (_scroll.hasClients && _scroll.offset != 0.0) {
+        _scroll.jumpTo(0.0);
+      }
+    });
     setState(() {
       _loading = true;
       _lyrics = null;
@@ -668,7 +673,8 @@ class _LiveLyricsViewState extends State<LiveLyricsView>
       source: source,
     );
     if (!mounted ||
-        _loadedTrackKey != LyricsService.cacheKey(trackId, source: source)) {
+        _loadedTrackKey != LyricsService.cacheKey(trackId, source: source) ||
+        !identical(_lyrics, lyrics)) {
       return;
     }
     setState(() {
@@ -700,7 +706,8 @@ class _LiveLyricsViewState extends State<LiveLyricsView>
       source: source,
     );
     if (!mounted ||
-        _loadedTrackKey != LyricsService.cacheKey(trackId, source: source)) {
+        _loadedTrackKey != LyricsService.cacheKey(trackId, source: source) ||
+        !identical(_lyrics, lyrics)) {
       return;
     }
     setState(() {
@@ -954,11 +961,13 @@ class _LiveLyricsViewState extends State<LiveLyricsView>
                       tone: const Color(0xFFFFB340),
                       onTap: () {
                         final lyrics = _lyrics;
+                        final target = widget.track;
                         Navigator.of(sheetCtx).pop();
-                        if (lyrics != null) {
+                        if (lyrics != null &&
+                            _loadedTrackKey == _identityFor(target)) {
                           unawaited(
-                            _fetchPronunciation(widget.track.id, lyrics,
-                                source: widget.track.source),
+                            _fetchPronunciation(target.id, lyrics,
+                                source: target.source),
                           );
                         }
                       },
@@ -971,10 +980,12 @@ class _LiveLyricsViewState extends State<LiveLyricsView>
                       tone: const Color(0xFFFFB340),
                       onTap: () {
                         final lyrics = _lyrics;
+                        final target = widget.track;
                         Navigator.of(sheetCtx).pop();
-                        if (lyrics != null) {
-                          unawaited(_fetchTranslation(widget.track.id, lyrics,
-                              source: widget.track.source));
+                        if (lyrics != null &&
+                            _loadedTrackKey == _identityFor(target)) {
+                          unawaited(_fetchTranslation(target.id, lyrics,
+                              source: target.source));
                         }
                       },
                     ),
@@ -1018,6 +1029,8 @@ class _LiveLyricsViewState extends State<LiveLyricsView>
 
   void _openSourcePickerSheet() {
     HapticFeedback.selectionClick();
+    final target = widget.track;
+    final targetKey = _identityFor(target);
     showFrostedPopup<void>(
       context: context,
       backgroundColor: LyricLook.sheet,
@@ -1026,9 +1039,12 @@ class _LiveLyricsViewState extends State<LiveLyricsView>
         borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
       ),
       builder: (_) => _LyricsSourceSheet(
-        track: widget.track,
+        track: target,
         currentLyrics: _lyrics,
-        onSelect: _applySelectedLyrics,
+        onSelect: (chosen) {
+          if (!mounted || _loadedTrackKey != targetKey) return;
+          _applySelectedLyrics(chosen);
+        },
       ),
     );
   }
@@ -1117,6 +1133,13 @@ class _LiveLyricsViewState extends State<LiveLyricsView>
             : (_activeIndex >= 0 && _activeIndex < lyrics.lines.length)
                 ? _activeIndex
                 : 0;
+    final secondaryByIndex = <int, String>{
+      for (var i = 0; i < lyrics.lines.length; i++)
+        i: _secondaryFor(i, lyrics.lines[i].text),
+    };
+    final largerText = _largerText;
+    final hideOriginal = _hideOriginal;
+    final messenger = ScaffoldMessenger.maybeOf(context);
     showFrostedPopup<void>(
       context: context,
       backgroundColor: LyricLook.sheet,
@@ -1128,10 +1151,11 @@ class _LiveLyricsViewState extends State<LiveLyricsView>
         track: widget.track,
         palette: widget.palette,
         lyrics: lyrics,
-        secondaryFor: _secondaryFor,
-        largerText: _largerText,
-        hideOriginal: _hideOriginal,
+        secondaryByIndex: secondaryByIndex,
+        largerText: largerText,
+        hideOriginal: hideOriginal,
         initialIndex: initial,
+        messenger: messenger,
       ),
     );
   }
@@ -1161,6 +1185,13 @@ class _LiveLyricsViewState extends State<LiveLyricsView>
         _activeLeadPos = _leadPos[index] ?? _activeLeadPos;
         _activeIndex = index;
         _inMusicBreak = false;
+      } else if (line.isBackground) {
+        final anchor = _bgAnchor[index];
+        if (anchor != null) {
+          _activeLeadPos = _leadPos[anchor] ?? _activeLeadPos;
+          _activeIndex = anchor;
+          _inMusicBreak = false;
+        }
       }
       _activeBgSet = _computeActiveBgSet(lyrics, line.startMs);
       _activeLeadSet = _computeActiveLeadSet(
@@ -2827,7 +2858,15 @@ class _LyricsSourceSheetState extends State<_LyricsSourceSheet> {
               ],
             ),
             const SizedBox(height: 12),
-            for (final provider in _providers) _buildRow(provider),
+            Flexible(
+              child: ListView(
+                shrinkWrap: true,
+                padding: EdgeInsets.zero,
+                children: [
+                  for (final provider in _providers) _buildRow(provider),
+                ],
+              ),
+            ),
           ],
         ),
       ),
@@ -2991,19 +3030,21 @@ class _LyricShareSheet extends StatefulWidget {
   final Track track;
   final ArtworkPalette palette;
   final SyncedLyrics lyrics;
-  final String Function(int index, String original) secondaryFor;
+  final Map<int, String> secondaryByIndex;
   final LyricLargerText largerText;
   final bool hideOriginal;
   final int initialIndex;
+  final ScaffoldMessengerState? messenger;
 
   const _LyricShareSheet({
     required this.track,
     required this.palette,
     required this.lyrics,
-    required this.secondaryFor,
+    required this.secondaryByIndex,
     required this.largerText,
     required this.hideOriginal,
     required this.initialIndex,
+    this.messenger,
   });
 
   @override
@@ -3031,7 +3072,7 @@ class _LyricShareSheetState extends State<_LyricShareSheet> {
     final line = widget.lyrics.lines[i];
     if (line.isBackground) return '(${line.text})';
     final original = line.text;
-    final secondary = widget.secondaryFor(i, original);
+    final secondary = widget.secondaryByIndex[i] ?? '';
     if (secondary.isEmpty) return original;
     if (widget.hideOriginal ||
         widget.largerText == LyricLargerText.pronunciation) {
@@ -3048,7 +3089,7 @@ class _LyricShareSheetState extends State<_LyricShareSheet> {
   void _copy(String text, String message) {
     Clipboard.setData(ClipboardData(text: text));
     Navigator.of(context).pop();
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+    (widget.messenger ?? ScaffoldMessenger.maybeOf(context))?.showSnackBar(
       SnackBar(content: Text(message), backgroundColor: LyricLook.sheet),
     );
   }

@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import '../models.dart';
 import '../play.dart';
+import '../services/audio_tagger.dart';
 import '../services/downloads_manager.dart';
 import '../services/library_dedup.dart';
 import '../services/library_stats.dart';
@@ -276,7 +277,15 @@ Future<void> exportPlaylistFromUi(
   UserPlaylist playlist,
 ) async {
   final messenger = ScaffoldMessenger.maybeOf(context);
-  final results = await PlaylistTransferService().writeExports(playlist);
+  final List<PlaylistExportResult> results;
+  try {
+    results = await PlaylistTransferService().writeExports(playlist);
+  } catch (error) {
+    messenger?.showSnackBar(
+      SnackBar(content: Text('Export failed: $error')),
+    );
+    return;
+  }
   if (!context.mounted) return;
   await showFrostedPopup<void>(
     context: context,
@@ -721,31 +730,31 @@ class _ListeningStatsScreenState extends State<ListeningStatsScreen> {
                   color: scheme.surfaceContainer,
                   child: Column(
                     children: [
-                      for (final track in stats.recent)
+                      for (var i = 0; i < stats.recent.length; i++)
                         ListTile(
                           dense: true,
                           contentPadding:
                               const EdgeInsets.fromLTRB(12, 0, 14, 0),
                           leading: CoverArt(
-                            url: track.images,
+                            url: stats.recent[i].images,
                             size: 38,
                             radius: 8,
                           ),
                           title: Text(
-                            track.name,
+                            stats.recent[i].name,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
                           subtitle: Text(
-                            track.artists,
+                            stats.recent[i].artists,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
                           onTap: () => playTrack(
                             context,
-                            track,
+                            stats.recent[i],
                             queue: stats.recent,
-                            index: stats.recent.indexOf(track),
+                            index: i,
                             contextLabel: 'Recently played',
                           ),
                         ),
@@ -843,7 +852,17 @@ class _DuplicateCleanupScreenState extends State<DuplicateCleanupScreen> {
       for (final track in group.tracks)
         if (_trackKey(track) != keepKey && track.id != kept.id) track.id,
     };
-    if (ids.isEmpty) return;
+    if (ids.isEmpty) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'These entries share the same track ID across sources and cannot be removed separately.',
+          ),
+        ),
+      );
+      return;
+    }
     await LibraryStore.instance.removeTracks(ids);
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -858,7 +877,8 @@ class _DuplicateCleanupScreenState extends State<DuplicateCleanupScreen> {
 
   Future<void> _removeAll(List<DuplicateGroup> groups) async {
     var entries = 0;
-    final ids = <String>{};
+    final keptIds = <String>{};
+    final candidates = <String>{};
     for (final group in groups) {
       final key = _keptByGroup[_groupKey(group)] ??
           _trackKey(
@@ -867,11 +887,14 @@ class _DuplicateCleanupScreenState extends State<DuplicateCleanupScreen> {
         (track) => _trackKey(track) == key,
         orElse: () => group.tracks.first,
       );
+      keptIds.add(kept.id);
       for (final track in group.tracks) {
         if (_trackKey(track) == key || track.id == kept.id) continue;
-        if (ids.add(track.id)) entries++;
+        candidates.add(track.id);
       }
     }
+    final ids = candidates.difference(keptIds);
+    entries = ids.length;
     if (ids.isEmpty) return;
     final confirm = await showDialog<bool>(
       context: context,
@@ -1273,9 +1296,14 @@ class _LocalRetagScreenState extends State<LocalRetagScreen> {
   Future<void> _loadEmbeddedExtras() async {
     if (widget.file.filePath.trim().isEmpty) return;
     setState(() => _loadingTags = true);
-    final tags = await LocalLibraryService.instance.readFileTags(
-      widget.file.filePath,
-    );
+    AudioTagData? tags;
+    try {
+      tags = await LocalLibraryService.instance.readFileTags(
+        widget.file.filePath,
+      );
+    } catch (_) {
+      tags = null;
+    }
     if (!mounted) return;
     setState(() {
       _loadingTags = false;

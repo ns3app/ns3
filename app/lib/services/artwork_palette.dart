@@ -133,27 +133,45 @@ class ArtworkPaletteExtractor {
   }
 
   Future<ArtworkPalette?> _compute(String url) async {
-    HttpClient? client;
     ui.Codec? codec;
     ui.Image? img;
+    HttpClient? client;
     try {
-      client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
-      final req = await client
-          .getUrl(Uri.parse(url))
-          .timeout(const Duration(seconds: 6));
-      req.headers.set(HttpHeaders.userAgentHeader, 'ns3/1.0');
-      final res = await req.close().timeout(const Duration(seconds: 6));
-      if (res.statusCode != 200) {
-        await res.drain<void>();
-        return null;
-      }
+      Uint8List bytes;
+      final trimmed = url.trim();
+      final isLocalFile =
+          trimmed.startsWith('file://') || trimmed.startsWith('/');
+      if (isLocalFile) {
+        final file = trimmed.startsWith('file://')
+            ? File.fromUri(Uri.parse(trimmed))
+            : File(trimmed);
+        if (!await file.exists()) return null;
+        final length = await file.length();
+        if (length <= 0 || length > 8 * 1024 * 1024) return null;
+        bytes = await file.readAsBytes();
+      } else {
+        client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
+        final req = await client
+            .getUrl(Uri.parse(url))
+            .timeout(const Duration(seconds: 6));
+        req.headers.set(HttpHeaders.userAgentHeader, 'ns3/1.0');
+        final res = await req.close().timeout(const Duration(seconds: 6));
+        if (res.statusCode != 200) {
+          try {
+            await res.drain<void>().timeout(const Duration(seconds: 2));
+          } catch (_) {}
+          return null;
+        }
 
-      final builder = BytesBuilder(copy: false);
-      await for (final chunk in res.timeout(const Duration(seconds: 6))) {
-        builder.add(chunk);
-        if (builder.length > 512 * 1024) break;
+        final builder = BytesBuilder(copy: false);
+        await for (final chunk in res.timeout(const Duration(seconds: 6))) {
+          builder.add(chunk);
+          if (builder.length > 512 * 1024) {
+            return null;
+          }
+        }
+        bytes = builder.takeBytes();
       }
-      final bytes = builder.takeBytes();
       if (bytes.isEmpty) return null;
 
       codec = await ui.instantiateImageCodec(

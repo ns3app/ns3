@@ -1,6 +1,7 @@
 use std::{
     cell::RefCell,
     ffi::{CStr, CString, c_char},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     ptr,
 };
@@ -49,10 +50,17 @@ unsafe fn read_c(pointer: *const c_char) -> Result<String> {
         .map_err(|_| Ns3Error::new("invalid utf-8"))
 }
 
+fn panic_envelope() -> *mut c_char {
+    to_c_string(json!({ "ok": false, "error": "internal native panic" }).to_string())
+}
+
 /// Last error message from the calling thread (used when `ns3_load` returns null).
 #[unsafe(no_mangle)]
 pub extern "C" fn ns3_last_error() -> *mut c_char {
-    LAST_ERROR.with(|slot| to_c_string(slot.borrow().clone()))
+    catch_unwind(AssertUnwindSafe(|| {
+        LAST_ERROR.with(|slot| to_c_string(slot.borrow().clone()))
+    }))
+    .unwrap_or_else(|_| ptr::null_mut())
 }
 
 /// Load an extension package. Returns null on failure; see `ns3_last_error`.
@@ -64,20 +72,26 @@ pub extern "C" fn ns3_load(
     extension_path: *const c_char,
     data_dir: *const c_char,
 ) -> *mut Ns3Handle {
-    let result = (|| -> Result<Ns3Handle> {
-        let extension_path = unsafe { read_c(extension_path)? };
-        let data_dir = unsafe { read_c(data_dir)? };
-        let host = ExtensionHost::load(Path::new(&extension_path), Path::new(&data_dir))?;
-        Ok(Ns3Handle { host })
-    })();
+    catch_unwind(AssertUnwindSafe(|| {
+        let result = (|| -> Result<Ns3Handle> {
+            let extension_path = unsafe { read_c(extension_path)? };
+            let data_dir = unsafe { read_c(data_dir)? };
+            let host = ExtensionHost::load(Path::new(&extension_path), Path::new(&data_dir))?;
+            Ok(Ns3Handle { host })
+        })();
 
-    match result {
-        Ok(handle) => Box::into_raw(Box::new(handle)),
-        Err(error) => {
-            set_last_error(&error.to_string());
-            ptr::null_mut()
+        match result {
+            Ok(handle) => Box::into_raw(Box::new(handle)),
+            Err(error) => {
+                set_last_error(&error.to_string());
+                ptr::null_mut()
+            }
         }
-    }
+    }))
+    .unwrap_or_else(|_| {
+        set_last_error("internal native panic");
+        ptr::null_mut()
+    })
 }
 
 /// Call a registered extension function with JSON-encoded arguments.
@@ -94,22 +108,25 @@ pub unsafe extern "C" fn ns3_call(
     method: *const c_char,
     args_json: *const c_char,
 ) -> *mut c_char {
-    let result = (|| -> Result<Value> {
-        if handle.is_null() {
-            return Err(Ns3Error::new("null handle"));
-        }
-        let handle = unsafe { &*handle };
-        let method = unsafe { read_c(method)? };
-        let args_text = unsafe { read_c(args_json)? };
-        let args: Vec<Value> = serde_json::from_str(&args_text)?;
-        handle.host.call(&method, &args)
-    })();
+    catch_unwind(AssertUnwindSafe(|| {
+        let result = (|| -> Result<Value> {
+            if handle.is_null() {
+                return Err(Ns3Error::new("null handle"));
+            }
+            let handle = unsafe { &*handle };
+            let method = unsafe { read_c(method)? };
+            let args_text = unsafe { read_c(args_json)? };
+            let args: Vec<Value> = serde_json::from_str(&args_text)?;
+            handle.host.call(&method, &args)
+        })();
 
-    let envelope = match result {
-        Ok(data) => json!({ "ok": true, "data": data }),
-        Err(error) => json!({ "ok": false, "error": error.to_string() }),
-    };
-    to_c_string(envelope.to_string())
+        let envelope = match result {
+            Ok(data) => json!({ "ok": true, "data": data }),
+            Err(error) => json!({ "ok": false, "error": error.to_string() }),
+        };
+        to_c_string(envelope.to_string())
+    }))
+    .unwrap_or_else(|_| panic_envelope())
 }
 
 /// Apply settings overrides and re-run the extension's initialize hook.
@@ -124,21 +141,24 @@ pub unsafe extern "C" fn ns3_initialize(
     handle: *mut Ns3Handle,
     config_json: *const c_char,
 ) -> *mut c_char {
-    let result = (|| -> Result<Value> {
-        if handle.is_null() {
-            return Err(Ns3Error::new("null handle"));
-        }
-        let handle = unsafe { &mut *handle };
-        let config_text = unsafe { read_c(config_json)? };
-        let config: Value = serde_json::from_str(&config_text)?;
-        handle.host.initialize(config)
-    })();
+    catch_unwind(AssertUnwindSafe(|| {
+        let result = (|| -> Result<Value> {
+            if handle.is_null() {
+                return Err(Ns3Error::new("null handle"));
+            }
+            let handle = unsafe { &mut *handle };
+            let config_text = unsafe { read_c(config_json)? };
+            let config: Value = serde_json::from_str(&config_text)?;
+            handle.host.initialize(config)
+        })();
 
-    let envelope = match result {
-        Ok(data) => json!({ "ok": true, "data": data }),
-        Err(error) => json!({ "ok": false, "error": error.to_string() }),
-    };
-    to_c_string(envelope.to_string())
+        let envelope = match result {
+            Ok(data) => json!({ "ok": true, "data": data }),
+            Err(error) => json!({ "ok": false, "error": error.to_string() }),
+        };
+        to_c_string(envelope.to_string())
+    }))
+    .unwrap_or_else(|_| panic_envelope())
 }
 
 /// Current extension settings as a JSON object.
@@ -147,11 +167,14 @@ pub unsafe extern "C" fn ns3_initialize(
 /// `handle` must come from `ns3_load`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ns3_get_settings(handle: *mut Ns3Handle) -> *mut c_char {
-    if handle.is_null() {
-        return to_c_string("{}".to_string());
-    }
-    let handle = unsafe { &*handle };
-    to_c_string(handle.host.settings().to_string())
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return to_c_string("{}".to_string());
+        }
+        let handle = unsafe { &*handle };
+        to_c_string(handle.host.settings().to_string())
+    }))
+    .unwrap_or_else(|_| to_c_string("{}".to_string()))
 }
 
 /// Manifest of the loaded extension as JSON.
@@ -160,14 +183,17 @@ pub unsafe extern "C" fn ns3_get_settings(handle: *mut Ns3Handle) -> *mut c_char
 /// `handle` must come from `ns3_load`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ns3_manifest_json(handle: *mut Ns3Handle) -> *mut c_char {
-    if handle.is_null() {
-        return to_c_string("{}".to_string());
-    }
-    let handle = unsafe { &*handle };
-    match serde_json::to_string(handle.host.manifest()) {
-        Ok(text) => to_c_string(text),
-        Err(_) => to_c_string("{}".to_string()),
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return to_c_string("{}".to_string());
+        }
+        let handle = unsafe { &*handle };
+        match serde_json::to_string(handle.host.manifest()) {
+            Ok(text) => to_c_string(text),
+            Err(_) => to_c_string("{}".to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| to_c_string("{}".to_string()))
 }
 
 /// Free a string returned by this library.
@@ -177,10 +203,12 @@ pub unsafe extern "C" fn ns3_manifest_json(handle: *mut Ns3Handle) -> *mut c_cha
 /// freed exactly once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ns3_free_string(pointer: *mut c_char) {
-    if pointer.is_null() {
-        return;
-    }
-    unsafe { drop(CString::from_raw(pointer)) };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if pointer.is_null() {
+            return;
+        }
+        unsafe { drop(CString::from_raw(pointer)) };
+    }));
 }
 
 /// Destroy an extension handle.
@@ -189,10 +217,12 @@ pub unsafe extern "C" fn ns3_free_string(pointer: *mut c_char) {
 /// `handle` must come from `ns3_load` and be destroyed exactly once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ns3_destroy(handle: *mut Ns3Handle) {
-    if handle.is_null() {
-        return;
-    }
-    unsafe { drop(Box::from_raw(handle)) };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return;
+        }
+        unsafe { drop(Box::from_raw(handle)) };
+    }));
 }
 
 /* ==========================================================================
@@ -211,16 +241,19 @@ unsafe fn with_args(
     args_json: *const c_char,
     run: impl FnOnce(&Value) -> Result<Value>,
 ) -> *mut c_char {
-    let result = (|| -> Result<Value> {
-        let text = unsafe { read_c(args_json)? };
-        let args: Value = serde_json::from_str(&text)
-            .map_err(|error| Ns3Error::new(format!("invalid FFI arguments: {error}")))?;
-        if !args.is_object() {
-            return Err(Ns3Error::new("FFI arguments must be a JSON object"));
-        }
-        run(&args)
-    })();
-    envelope(result)
+    catch_unwind(AssertUnwindSafe(|| {
+        let result = (|| -> Result<Value> {
+            let text = unsafe { read_c(args_json)? };
+            let args: Value = serde_json::from_str(&text)
+                .map_err(|error| Ns3Error::new(format!("invalid FFI arguments: {error}")))?;
+            if !args.is_object() {
+                return Err(Ns3Error::new("FFI arguments must be a JSON object"));
+            }
+            run(&args)
+        })();
+        envelope(result)
+    }))
+    .unwrap_or_else(|_| panic_envelope())
 }
 
 fn required_str<'a>(args: &'a Value, keys: &[&str]) -> Result<&'a str> {

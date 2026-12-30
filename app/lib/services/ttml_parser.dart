@@ -26,6 +26,8 @@
 /// Malformed input returns `null` so callers can fall back to LRC / plain.
 library;
 
+import 'dart:math' as math;
+
 import 'lyric_models.dart';
 
 /// Sentinel for a syllable whose `end` was not supplied by the source. The
@@ -72,6 +74,7 @@ class _TtmlParser {
     final s = raw.trimLeft();
     final m = RegExp(
       r'^(?:\uFEFF)?(?:<\?xml[^>]*\?>\s*)?(?:<!--.*?-->\s*)*<([A-Za-z0-9_]+:)?tt[\s>]',
+      dotAll: true,
     ).firstMatch(s);
     return m != null;
   }
@@ -142,10 +145,9 @@ class _TtmlParser {
       final section = entry.section;
 
       final pBegin = _time(p.attrs['begin']);
-      final pEnd = _time(p.attrs['end']) ??
-          (p.attrs['dur'] != null && pBegin != null
-              ? pBegin + _time(p.attrs['dur'])!
-              : null);
+      final pDur = p.attrs['dur'] != null ? _time(p.attrs['dur']) : null;
+      final pEnd =
+          _time(p.attrs['end']) ?? (pBegin != null && pDur != null ? pBegin + pDur : null);
 
       // `ttm:agent` may appear on <p> as `agent` or `singer`; if the agent
       // references an unknown id but carries a name, register it inline.
@@ -318,7 +320,8 @@ class _TtmlParser {
         final b = _time(node.attrs['begin']);
         var e = _time(node.attrs['end']);
         if (e == null && b != null && node.attrs['dur'] != null) {
-          e = b + _time(node.attrs['dur'])!;
+          final dur = _time(node.attrs['dur']);
+          if (dur != null) e = b + dur;
         }
 
         if (node.hasElementChildren) {
@@ -414,7 +417,9 @@ class _TtmlParser {
       }
       if (s.startsWith('<![CDATA[', lt)) {
         final e = s.indexOf(']]>', lt + 9);
-        addText(e < 0 ? s.substring(lt + 9) : s.substring(lt + 9, e));
+        final rawCdata =
+            e < 0 ? s.substring(lt + 9) : s.substring(lt + 9, e);
+        if (rawCdata.isNotEmpty) stack.last.children.add(rawCdata);
         i = e < 0 ? n : e + 3;
         continue;
       }
@@ -518,11 +523,21 @@ class _TtmlParser {
       .replaceAll('&apos;', "'")
       .replaceAllMapped(
         RegExp('&#x([0-9a-fA-F]+);'),
-        (m) => String.fromCharCode(int.parse(m.group(1)!, radix: 16)),
+        (m) {
+          final code = int.tryParse(m.group(1)!, radix: 16);
+          return (code != null && code >= 0 && code <= 0x10FFFF)
+              ? String.fromCharCode(code)
+              : m.group(0)!;
+        },
       )
       .replaceAllMapped(
         RegExp(r'&#(\d+);'),
-        (m) => String.fromCharCode(int.parse(m.group(1)!)),
+        (m) {
+          final code = int.tryParse(m.group(1)!);
+          return (code != null && code >= 0 && code <= 0x10FFFF)
+              ? String.fromCharCode(code)
+              : m.group(0)!;
+        },
       )
       .replaceAll('&amp;', '&');
 
@@ -563,7 +578,8 @@ class _ParagraphBuilder {
   final List<LyricWord> _bgWords = [];
   List<LyricSyllable> _currentSyllables = [];
   List<LyricSyllable> _currentBgSyllables = [];
-  bool _inBg = false;
+  int _bgDepth = 0;
+  bool get _inBg => _bgDepth > 0;
   bool _pendingSpace = true;
 
   _ParagraphBuilder({
@@ -596,14 +612,15 @@ class _ParagraphBuilder {
   void enterBackground() {
     // Flush the lead word in progress so a bg phrase doesn't accidentally
     // get attached to the lead word's syllables.
-    _flushLeadWord();
-    _inBg = true;
+    if (_bgDepth == 0) _flushLeadWord();
+    _bgDepth++;
     _pendingSpace = true;
   }
 
   void exitBackground() {
-    _flushBgWord();
-    _inBg = false;
+    if (_bgDepth == 0) return;
+    _bgDepth--;
+    if (_bgDepth == 0) _flushBgWord();
     _pendingSpace = true;
   }
 
@@ -669,14 +686,16 @@ class _ParagraphBuilder {
 
     if (_inBg) {
       if (begin == null) return;
-      final totalMs =
-          ((end ?? begin + 60) - begin).clamp(parts.length * 60, 20000);
+      _flushBgWord();
+      final int totalMs = ((end ?? begin + 60) - begin)
+          .clamp(parts.length * 60, math.max(20000, parts.length * 60))
+          .toInt();
       final perPart = totalMs ~/ parts.length;
       for (var i = 0; i < parts.length; i++) {
         final wStart = begin + i * perPart;
         final wEnd =
             i == parts.length - 1 ? begin + totalMs : begin + (i + 1) * perPart;
-        _currentBgSyllables.add(LyricSyllable(
+        _bgWords.add(LyricWord(
           text: parts[i],
           startMs: wStart,
           endMs: wEnd,
@@ -695,8 +714,9 @@ class _ParagraphBuilder {
 
     // Timed span with internal whitespace — emit separate words.
     _flushLeadWord();
-    final totalMs =
-        ((end ?? begin + 60) - begin).clamp(parts.length * 60, 20000);
+    final int totalMs = ((end ?? begin + 60) - begin)
+        .clamp(parts.length * 60, math.max(20000, parts.length * 60))
+        .toInt();
     final perPart = totalMs ~/ parts.length;
     for (var i = 0; i < parts.length; i++) {
       final wStart = begin + i * perPart;
@@ -717,7 +737,9 @@ class _ParagraphBuilder {
     if (parts.isEmpty) return;
     final start = pBegin ?? 0;
     final end = pEnd ?? start + parts.length * 200;
-    final span = (end - start).clamp(parts.length * 60, 20000);
+    final int span = (end - start)
+        .clamp(parts.length * 60, math.max(20000, parts.length * 60))
+        .toInt();
     final weights = parts.map((p) => p.length + 1.4).toList();
     final total = weights.fold<double>(0, (a, b) => a + b);
     var cursor = start.toDouble();

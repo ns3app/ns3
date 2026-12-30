@@ -10,6 +10,7 @@ import 'package:flutter/services.dart';
 import '../paths.dart';
 import '../player/rewind_shapes_backdrop.dart';
 import '../routes/page_transitions.dart';
+import '../services/app_log.dart';
 import '../services/artwork_palette.dart';
 import '../services/listening_rewind.dart';
 import '../widgets/cover_art.dart';
@@ -283,12 +284,16 @@ class _ListeningRewindBannerState extends State<ListeningRewindBanner> {
       if (mounted && _spotlight != null) setState(() => _spotlight = null);
       return;
     }
-    await listeningRecorder.flush();
-    final range = ListeningRewindRange.of(candidate.period, now);
-    final hasStory = await ListeningStatisticsStore.instance.hasStory(range);
-    if (!mounted || token != _checkToken) return;
-    final next = hasStory ? candidate : null;
-    if (next != _spotlight) setState(() => _spotlight = next);
+    try {
+      await listeningRecorder.flush();
+      final range = ListeningRewindRange.of(candidate.period, now);
+      final hasStory = await ListeningStatisticsStore.instance.hasStory(range);
+      if (!mounted || token != _checkToken) return;
+      final next = hasStory ? candidate : null;
+      if (next != _spotlight) setState(() => _spotlight = next);
+    } catch (error) {
+      AppLog.instance.debug('rewind', 'spotlight check failed: $error');
+    }
   }
 
   @override

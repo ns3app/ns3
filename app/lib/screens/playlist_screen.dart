@@ -6,6 +6,7 @@ import '../models.dart';
 import '../play.dart';
 import '../services/library_store.dart';
 import '../services/player_controller.dart';
+import '../services/provider_guard.dart';
 import '../widgets/common.dart';
 import '../widgets/cover_art.dart';
 import '../widgets/download_actions.dart';
@@ -191,9 +192,18 @@ class _PlaylistScreenState extends State<PlaylistScreen>
                   itemCount: tracks.length,
                   itemBuilder: (context, index) {
                     final track = tracks[index];
+                    var occ = 0;
+                    for (var i = 0; i < index; i++) {
+                      if (tracks[i].id == track.id &&
+                          tracks[i].source == track.source) {
+                        occ++;
+                      }
+                    }
                     final isCurrent = playingId == track.id;
                     return Dismissible(
-                      key: ValueKey('pl-${playlist.id}-${track.id}-$index'),
+                      key: ValueKey(
+                        'pl-${playlist.id}-${track.source}|${track.id}#$occ',
+                      ),
                       direction: DismissDirection.endToStart,
                       background: Container(
                         alignment: Alignment.centerRight,
@@ -351,7 +361,9 @@ class _PlaylistScreenState extends State<PlaylistScreen>
                       },
                       itemBuilder: (_) => [
                         if (tracks.any(
-                          (track) => !track.id.startsWith('local:'),
+                          (track) =>
+                              !track.id.startsWith('local:') &&
+                              !isOnlineOnlySource(track.source),
                         ))
                           const PopupMenuItem(
                             value: 'download_all',

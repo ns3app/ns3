@@ -11,7 +11,6 @@ import '../services/library_store.dart';
 import '../services/player_controller.dart';
 import '../services/proxy_service.dart';
 import '../services/song_cache.dart';
-import '../widgets/common.dart';
 import '../widgets/cover_art.dart';
 import '../widgets/frosted_popup.dart';
 import '../widgets/grouped_ui_widgets.dart';
@@ -270,7 +269,9 @@ class PlaybackSettingsSubPage extends StatelessWidget {
                       label: Text(opt.label),
                       selected: opt.endOfTrack
                           ? player.sleepEndOfTrack
-                          : (opt.minutes == 0 && !player.hasSleepTimer),
+                          : opt.minutes == 0
+                              ? !player.hasSleepTimer
+                              : false,
                       onSelected: (_) {
                         Navigator.of(sheetCtx).pop();
                         if (opt.endOfTrack) {
@@ -406,7 +407,7 @@ class PlaybackSettingsSubPage extends StatelessWidget {
 }
 
 /// Personalization sub-page: content region, hidden songs & taste profile.
-class PersonalizationSettingsSubPage extends StatelessWidget {
+class PersonalizationSettingsSubPage extends StatefulWidget {
   final List<String> regionOptions;
   final String currentRegion;
   final Future<void> Function(String region) onRegionChanged;
@@ -418,8 +419,25 @@ class PersonalizationSettingsSubPage extends StatelessWidget {
     required this.onRegionChanged,
   });
 
+  @override
+  State<PersonalizationSettingsSubPage> createState() =>
+      _PersonalizationSettingsSubPageState();
+}
+
+class _PersonalizationSettingsSubPageState
+    extends State<PersonalizationSettingsSubPage> {
+  late String _region = widget.currentRegion;
+
+  @override
+  void didUpdateWidget(PersonalizationSettingsSubPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.currentRegion != widget.currentRegion) {
+      _region = widget.currentRegion;
+    }
+  }
+
   void _showRegionSheet(BuildContext context, String selected) {
-    if (regionOptions.isEmpty) return;
+    if (widget.regionOptions.isEmpty) return;
     showFrostedPopup<void>(
       context: context,
       builder: (sheetCtx) => SafeArea(
@@ -441,7 +459,7 @@ class PersonalizationSettingsSubPage extends StatelessWidget {
                 child: ListView(
                   shrinkWrap: true,
                   children: [
-                    for (final code in regionOptions)
+                    for (final code in widget.regionOptions)
                       ListTile(
                         leading: Icon(
                           code == selected
@@ -457,7 +475,11 @@ class PersonalizationSettingsSubPage extends StatelessWidget {
                         ),
                         onTap: () {
                           Navigator.of(sheetCtx).pop();
-                          onRegionChanged(code);
+                          unawaited(
+                            widget.onRegionChanged(code).then((_) {
+                              if (mounted) setState(() => _region = code);
+                            }),
+                          );
                         },
                       ),
                   ],
@@ -586,14 +608,15 @@ class PersonalizationSettingsSubPage extends StatelessWidget {
       listenable: LibraryStore.instance,
       builder: (context, _) {
         final store = LibraryStore.instance;
-        final activeRegion =
-            currentRegion.isNotEmpty ? currentRegion : (regionOptions.firstOrNull ?? '');
+        final activeRegion = _region.isNotEmpty
+            ? _region
+            : (widget.regionOptions.firstOrNull ?? '');
         return SubPageScaffold(
           title: 'Personalization',
           children: [
             GroupedCard(
               children: [
-                if (regionOptions.isNotEmpty) ...[
+                if (widget.regionOptions.isNotEmpty) ...[
                   GroupedSettingsTile(
                     icon: Icons.public_rounded,
                     title: 'Content region',
@@ -1426,7 +1449,7 @@ class _ProxySettingsSubPageState extends State<ProxySettingsSubPage> {
 }
 
 /// Logs & diagnostics sub-page.
-class DiagnosticsSettingsSubPage extends StatelessWidget {
+class DiagnosticsSettingsSubPage extends StatefulWidget {
   final BackendClient backend;
   final bool debugLogging;
   final bool canToggleDebug;
@@ -1443,7 +1466,25 @@ class DiagnosticsSettingsSubPage extends StatelessWidget {
   });
 
   @override
+  State<DiagnosticsSettingsSubPage> createState() =>
+      _DiagnosticsSettingsSubPageState();
+}
+
+class _DiagnosticsSettingsSubPageState
+    extends State<DiagnosticsSettingsSubPage> {
+  late bool _debugLogging = widget.debugLogging;
+
+  @override
+  void didUpdateWidget(DiagnosticsSettingsSubPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.debugLogging != widget.debugLogging) {
+      _debugLogging = widget.debugLogging;
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final backend = widget.backend;
     final startupErrors = backend.startupErrors;
     return SubPageScaffold(
       title: 'Logs & diagnostics',
@@ -1471,8 +1512,17 @@ class DiagnosticsSettingsSubPage extends StatelessWidget {
               subtitle: const Text(
                 'Record verbose stream and search diagnostics',
               ),
-              value: debugLogging,
-              onChanged: canToggleDebug ? onDebugChanged : null,
+              value: _debugLogging,
+              onChanged: widget.canToggleDebug
+                  ? (value) {
+                      setState(() => _debugLogging = value);
+                      unawaited(
+                        widget.onDebugChanged(value).catchError((_) {
+                          if (mounted) setState(() => _debugLogging = !value);
+                        }),
+                      );
+                    }
+                  : null,
             ),
           ],
         ),
@@ -1501,7 +1551,7 @@ class DiagnosticsSettingsSubPage extends StatelessWidget {
                             builder: (_) => ExtensionDetailScreen(
                               backend: backend,
                               extensionName: info.name,
-                              onChanged: onExtensionsChanged,
+                              onChanged: widget.onExtensionsChanged,
                             ),
                           ),
                         );
@@ -1538,76 +1588,248 @@ class DiagnosticsSettingsSubPage extends StatelessWidget {
   }
 }
 
-/// About sub-page displaying lowercase ns3 branding and version metadata.
+/// About sub-page displaying lowercase ns3 branding, contributors, links,
+/// version badge, and open-source licenses.
 class AboutSettingsSubPage extends StatelessWidget {
   final String? engineVersion;
 
   const AboutSettingsSubPage({super.key, this.engineVersion});
 
+  static const String _appVersion = '1.0.0';
+  static const String _buildNumber = '1';
+  static const String _repoPath = 'ns3app/ns3';
+  static const String _repoUrl = 'https://github.com/$_repoPath';
+  static const String _issuesUrl = '$_repoUrl/issues/new';
+  static const String _ownerName = 'Issan Naik';
+  static const String _copyright = '© 2026 Issan Naik';
+
+  Future<void> _openUrl(BuildContext context, String url) async {
+    final opened = await openExternalUrl(url);
+    if (!opened && context.mounted) {
+      await Clipboard.setData(ClipboardData(text: url));
+      if (!context.mounted) return;
+      _showToast(context, 'Unable to open link — copied to clipboard');
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final hasEngine = engineVersion != null && engineVersion!.isNotEmpty;
+    final versionLine = hasEngine
+        ? 'v$_appVersion (build $_buildNumber) • core v$engineVersion'
+        : 'v$_appVersion (build $_buildNumber)';
+    final copyLine = hasEngine
+        ? 'ns3 v$_appVersion (core v$engineVersion) — $_ownerName'
+        : 'ns3 v$_appVersion — $_ownerName';
+
     return SubPageScaffold(
       title: 'About',
       children: [
-        GroupedCard(
+        const SizedBox(height: 4),
+        const _AboutHeaderCard(version: _appVersion),
+        const SectionCaption('Contributors'),
+        ConnectedSettingsGroup(
           children: [
-            Padding(
-              padding: const EdgeInsets.all(20),
-              child: Row(
-                children: [
-                  const Ns3Logo(size: 60),
-                  const SizedBox(width: 16),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'ns3',
-                          style: Theme.of(context)
-                              .textTheme
-                              .headlineSmall
-                              ?.copyWith(
-                                fontWeight: FontWeight.w800,
-                                letterSpacing: -0.4,
-                              ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          'v1.0.0 • Issan Naik',
-                          style:
-                              Theme.of(context).textTheme.bodyMedium?.copyWith(
-                                    color: scheme.onSurfaceVariant,
-                                  ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const GroupedRowDivider(indent: 18),
-            GroupedSettingsTile(
-              icon: Icons.copy_rounded,
-              title: 'Copy app info',
-              subtitle: engineVersion != null && engineVersion!.isNotEmpty
-                  ? 'ns3 v1.0.0 (core v$engineVersion)'
-                  : 'ns3 v1.0.0 — Issan Naik',
-              showChevron: false,
-              onTap: () {
-                Clipboard.setData(
-                  ClipboardData(
-                    text: engineVersion != null && engineVersion!.isNotEmpty
-                        ? 'ns3 v1.0.0 (core v$engineVersion) — Issan Naik'
-                        : 'ns3 v1.0.0 — Issan Naik',
-                  ),
-                );
-                _showToast(context, 'App info copied');
-              },
+            ConnectedSettingsTile(
+              leading: _ContributorAvatar(name: _ownerName),
+              title: _ownerName,
+              subtitle: 'Developer & maintainer',
+              onTap: () => _openUrl(context, 'https://github.com/ns3app'),
             ),
           ],
         ),
+        const SectionCaption('Links'),
+        ConnectedSettingsGroup(
+          children: [
+            ConnectedSettingsTile(
+              icon: Icons.code_rounded,
+              iconColor: scheme.primary,
+              title: 'Source code',
+              subtitle: 'github.com/$_repoPath',
+              onTap: () => _openUrl(context, _repoUrl),
+            ),
+            ConnectedSettingsTile(
+              icon: Icons.bug_report_outlined,
+              iconColor: scheme.primary,
+              title: 'Report an issue',
+              subtitle: 'Found a bug? Let us know',
+              onTap: () => _openUrl(context, _issuesUrl),
+            ),
+            ConnectedSettingsTile(
+              icon: Icons.lightbulb_outline_rounded,
+              iconColor: scheme.primary,
+              title: 'Feature request',
+              subtitle: 'Share ideas to improve ns3',
+              onTap: () => _openUrl(context, _issuesUrl),
+            ),
+          ],
+        ),
+        const SectionCaption('App'),
+        ConnectedSettingsGroup(
+          children: [
+            ConnectedSettingsTile(
+              icon: Icons.info_outline_rounded,
+              iconColor: scheme.primary,
+              title: 'Version',
+              subtitle: versionLine,
+              trailing: Icon(
+                Icons.copy_rounded,
+                size: 18,
+                color: scheme.onSurfaceVariant,
+              ),
+              onTap: () {
+                Clipboard.setData(ClipboardData(text: copyLine));
+                _showToast(context, 'App info copied');
+              },
+            ),
+            ConnectedSettingsTile(
+              icon: Icons.policy_outlined,
+              iconColor: scheme.primary,
+              title: MaterialLocalizations.of(context).licensesPageTitle,
+              subtitle: 'Open-source licenses',
+              onTap: () => showLicensePage(
+                context: context,
+                applicationName: 'ns3',
+                applicationVersion: _appVersion,
+                applicationLegalese: _copyright,
+              ),
+            ),
+          ],
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+          child: Center(
+            child: Text(
+              _copyright,
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+            ),
+          ),
+        ),
       ],
+    );
+  }
+}
+
+class _AboutHeaderCard extends StatelessWidget {
+  final String version;
+
+  const _AboutHeaderCard({required this.version});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final shortestSide = MediaQuery.sizeOf(context).shortestSide;
+    final textScale = MediaQuery.textScalerOf(context)
+        .scale(1.0)
+        .clamp(1.0, 1.4);
+    final logoSize = (shortestSide * 0.22).clamp(72.0, 88.0);
+    final titleGap = (16 * (1 + ((textScale - 1) * 0.2))).clamp(12.0, 20.0);
+    final cachePx = (logoSize * MediaQuery.devicePixelRatioOf(context))
+        .ceil()
+        .clamp(64, 512);
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: connectedSurfaceColor(context),
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(22),
+        child: Column(
+          children: [
+            Container(
+              width: logoSize,
+              height: logoSize,
+              decoration: BoxDecoration(
+                color: scheme.primary,
+                shape: BoxShape.circle,
+              ),
+              padding: EdgeInsets.all(logoSize * 0.24),
+              child: Image.asset(
+                'assets/images/logo-transparent.png',
+                cacheWidth: cachePx,
+                color: scheme.onPrimary,
+                fit: BoxFit.contain,
+                errorBuilder: (_, __, ___) => ClipRRect(
+                  borderRadius: BorderRadius.circular(24),
+                  child: Image.asset(
+                    'assets/images/logo.png',
+                    width: logoSize,
+                    height: logoSize,
+                    cacheWidth: cachePx,
+                    fit: BoxFit.cover,
+                  ),
+                ),
+              ),
+            ),
+            SizedBox(height: titleGap),
+            Text(
+              'ns3',
+              textAlign: TextAlign.center,
+              style: theme.textTheme.headlineSmall?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+              decoration: BoxDecoration(
+                color: scheme.secondaryContainer,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Text(
+                'v$version',
+                style: theme.textTheme.labelMedium?.copyWith(
+                  color: scheme.onSecondaryContainer,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            SizedBox(height: titleGap),
+            Text(
+              'A modern music streaming and library app powered by extensions and a native audio core.',
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ContributorAvatar extends StatelessWidget {
+  final String name;
+
+  const _ContributorAvatar({required this.name});
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final initial = name.trim().isNotEmpty ? name.trim()[0].toUpperCase() : '?';
+    return Container(
+      width: 40,
+      height: 40,
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      alignment: Alignment.center,
+      child: Text(
+        initial,
+        style: TextStyle(
+          fontSize: 16,
+          fontWeight: FontWeight.w700,
+          color: scheme.onSurfaceVariant,
+        ),
+      ),
     );
   }
 }
@@ -1709,36 +1931,44 @@ class _ThemeCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return Material(
-      color: selected ? scheme.primaryContainer : scheme.surfaceContainer,
-      borderRadius: BorderRadius.circular(22),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        splashFactory: NoSplash.splashFactory,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 14),
-          child: Column(
-            children: [
-              Icon(
-                icon,
-                size: 24,
-                color: selected
-                    ? scheme.onPrimaryContainer
-                    : scheme.onSurfaceVariant,
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: selected ? scheme.primaryContainer : scheme.surfaceContainer,
+        borderRadius: BorderRadius.circular(22),
+      ),
+      child: Semantics(
+        button: true,
+        selected: selected,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 14),
+              child: Column(
+                children: [
+                  Icon(
+                    icon,
+                    size: 24,
+                    color: selected
+                        ? scheme.onPrimaryContainer
+                        : scheme.onSurfaceVariant,
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      color: selected
+                          ? scheme.onPrimaryContainer
+                          : scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
               ),
-              const SizedBox(height: 6),
-              Text(
-                label,
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w700,
-                  color: selected
-                      ? scheme.onPrimaryContainer
-                      : scheme.onSurfaceVariant,
-                ),
-              ),
-            ],
+            ),
           ),
         ),
       ),

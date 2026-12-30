@@ -185,3 +185,13 @@ Future<Uint8List?> pickImageBytes() async {
     return null;
   }
 }
+
+/// Opens an `http://` or `https://` URL in the user's browser.
+Future<bool> openExternalUrl(String url) async {
+  try {
+    return await _paths.invokeMethod<bool>('openExternalUrl', {'url': url}) ??
+        false;
+  } catch (_) {
+    return false;
+  }
+}

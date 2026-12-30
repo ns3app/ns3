@@ -1,7 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../backend.dart';
+import '../services/apple_music_auth.dart';
 import '../services/extension_settings.dart';
+import '../services/player_controller.dart';
 
 /// Generic, manifest-driven settings renderer for one installed extension.
 ///
@@ -85,7 +88,10 @@ class _ExtensionSettingsFormState extends State<ExtensionSettingsForm> {
   TextEditingController _controllerFor(String key) =>
       _controllers.putIfAbsent(key, TextEditingController.new);
 
+  int _loadSeq = 0;
+
   Future<void> _load() async {
+    final seq = ++_loadSeq;
     if (!mounted) return;
     setState(() {
       _loading = true;
@@ -95,11 +101,11 @@ class _ExtensionSettingsFormState extends State<ExtensionSettingsForm> {
       final payload = await widget.backend.settingsPayloadFor(
         widget.extension.name,
       );
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       _applyPayload(payload, syncControllers: true);
       setState(() => _loading = false);
     } catch (error, stack) {
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _loading = false;
         _error = '$error';
@@ -222,11 +228,42 @@ class _ExtensionSettingsFormState extends State<ExtensionSettingsForm> {
     if (_saving || action.isEmpty) return;
     setState(() => _saving = true);
     try {
-      await widget.backend.callExtension(widget.extension.name, action, []);
-      if (!mounted) return;
-      await _load();
-      widget.onChanged?.call();
-      _showMessage('${_label(def)} completed');
+      if (action == 'connectAppleMusic' &&
+          widget.extension.name == 'ns3-apple-music') {
+        final payload = await AppleMusicAuthService.connect(widget.backend);
+        PlayerController.instance.onAppleMusicAccountConnected();
+        if (!mounted) return;
+        if (payload != null) {
+          _applyPayload(payload, syncControllers: false);
+        }
+        widget.onChanged?.call();
+        _showMessage('Apple Music connected');
+      } else if (action == 'exportAppleOwnerSession' &&
+          widget.extension.name == 'ns3-apple-music') {
+        final path = await AppleMusicAuthService.exportOwnerSession(
+          widget.backend,
+        );
+        if (!mounted) return;
+        _showMessage('Owner session exported to $path');
+        return;
+      } else {
+        await widget.backend.callExtension(widget.extension.name, action, []);
+        if (!mounted) return;
+        await _load();
+        widget.onChanged?.call();
+        _showMessage('${_label(def)} completed');
+      }
+    } on PlatformException catch (error) {
+      final message = '${error.message ?? ''}'.trim();
+      if (error.code == 'apple_music_auth' &&
+          message.toLowerCase().contains('cancel')) {
+        _showMessage('Apple Music connection cancelled');
+      } else {
+        _showMessage(
+          '${_label(def)} failed: ${message.isNotEmpty ? message : error.code}',
+          error: true,
+        );
+      }
     } catch (error) {
       _showMessage('${_label(def)} failed: $error', error: true);
     } finally {
@@ -297,6 +334,13 @@ class _ExtensionSettingsFormState extends State<ExtensionSettingsForm> {
       final kind = '${def['type'] ?? 'string'}';
       final key = _key(def);
       if (key.isEmpty) continue;
+      if (widget.extension.name == 'ns3-apple-music' &&
+          (key == 'appleMediaUserToken' ||
+              (key == 'appleDeveloperToken' &&
+                  AppleMusicAuthService.hasSharedOwnerSession))) {
+        // Managed by the in-app Connect flow or the bundled owner session.
+        continue;
+      }
       switch (kind) {
         case 'boolean':
           final value = _settings[key] == true;
@@ -379,10 +423,37 @@ class _ExtensionSettingsFormState extends State<ExtensionSettingsForm> {
           break;
         case 'button':
           final action = '${def['action'] ?? ''}'.trim();
+          if (action == 'connectAppleMusic' &&
+              AppleMusicAuthService.hasSharedOwnerSession) {
+            children.add(
+              ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+                leading:
+                    Icon(Icons.verified_user_rounded, color: scheme.primary),
+                title: const Text(
+                  'Shared Apple Music account',
+                  style: TextStyle(fontWeight: FontWeight.w600),
+                ),
+                subtitle: const Text(
+                  'Streaming uses the account bundled with this build. '
+                  'No sign-in is needed.',
+                ),
+              ),
+            );
+            break;
+          }
+          if (action == 'exportAppleOwnerSession' &&
+              (AppleMusicAuthService.hasSharedOwnerSession ||
+                  !_secretsSet.contains('appleMediaUserToken'))) {
+            break;
+          }
           final actionAvailable =
               widget.extension.enabled && widget.extension.loaded;
           final description = '${def['description'] ?? ''}'.trim();
+          final connected = action == 'connectAppleMusic' &&
+              _secretsSet.contains('appleMediaUserToken');
           final helper = [
+            if (connected) 'Connected',
             if (description.isNotEmpty) description,
             if (!actionAvailable) 'Enable the extension to run this action',
           ].join(' • ');
@@ -398,7 +469,13 @@ class _ExtensionSettingsFormState extends State<ExtensionSettingsForm> {
                 onPressed: _saving || action.isEmpty || !actionAvailable
                     ? null
                     : () => _runAction(def),
-                child: const Text('Run'),
+                child: Text(
+                  action == 'connectAppleMusic'
+                      ? (_secretsSet.contains('appleMediaUserToken')
+                          ? 'Reconnect'
+                          : 'Connect')
+                      : 'Run',
+                ),
               ),
             ),
           );

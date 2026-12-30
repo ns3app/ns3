@@ -196,6 +196,7 @@ class LocalLibraryService extends ChangeNotifier {
   int _scannedAtMs = 0;
   bool _loaded = false;
   Future<void>? _initFuture;
+  Future<LocalScanResult>? _scanFuture;
   Future<void> _saveTail = Future<void>.value();
 
   List<LocalAudioFile> get files => List.unmodifiable(_files);
@@ -219,9 +220,11 @@ class LocalLibraryService extends ChangeNotifier {
           _files.clear();
           if (rawFiles is List) {
             for (final raw in rawFiles.whereType<Map>()) {
-              final entry =
-                  LocalAudioFile.fromJson(Map<String, dynamic>.from(raw));
-              if (entry.track.id.isNotEmpty) _files.add(entry);
+              try {
+                final entry =
+                    LocalAudioFile.fromJson(Map<String, dynamic>.from(raw));
+                if (entry.track.id.isNotEmpty) _files.add(entry);
+              } catch (_) {}
             }
           }
         }
@@ -272,9 +275,34 @@ class LocalLibraryService extends ChangeNotifier {
     bool enrichTags = true,
     bool forceTags = false,
     void Function(int done, int total)? onProgress,
+  }) {
+    final active = _scanFuture;
+    if (active != null) return active;
+    final run = _scanInternal(
+      enrichTags: enrichTags,
+      forceTags: forceTags,
+      onProgress: onProgress,
+    ).whenComplete(() {
+      _scanFuture = null;
+    });
+    _scanFuture = run;
+    return run;
+  }
+
+  Future<LocalScanResult> _scanInternal({
+    bool enrichTags = true,
+    bool forceTags = false,
+    void Function(int done, int total)? onProgress,
   }) async {
     await init();
-    final rawRows = await _listAudio();
+    final rawList = await _listAudio();
+    final seenRawIds = <String>{};
+    final rawRows = <Map<String, dynamic>>[];
+    for (final row in rawList) {
+      final id = _rawString(row, const ['id']);
+      if (id.isNotEmpty && !seenRawIds.add(id)) continue;
+      rawRows.add(row);
+    }
     final now = _clock().millisecondsSinceEpoch;
     final previous = <String, LocalAudioFile>{
       for (final entry in _files) entry.track.id: entry,
@@ -341,8 +369,8 @@ class LocalLibraryService extends ChangeNotifier {
           coverUri = old?.track.images ?? coverUri;
         }
       } else if (tags != null) {
-        hasCover = tags.hasCover || old?.hasCover == true;
-        coverUri = old?.track.images ?? '';
+        hasCover = forceTags ? tags.hasCover : (tags.hasCover || old?.hasCover == true);
+        coverUri = hasCover ? (old?.track.images ?? '') : '';
       } else {
         hasCover = old?.hasCover == true;
         coverUri = old?.track.images ?? '';
@@ -667,8 +695,10 @@ class LocalLibraryService extends ChangeNotifier {
     final rawFiles = data['files'];
     if (rawFiles is List) {
       for (final raw in rawFiles.whereType<Map>()) {
-        final entry = LocalAudioFile.fromJson(Map<String, dynamic>.from(raw));
-        if (entry.track.id.isNotEmpty) incoming.add(entry);
+        try {
+          final entry = LocalAudioFile.fromJson(Map<String, dynamic>.from(raw));
+          if (entry.track.id.isNotEmpty) incoming.add(entry);
+        } catch (_) {}
       }
     }
     if (!merge) {
@@ -794,12 +824,15 @@ class LocalLibraryService extends ChangeNotifier {
   }
 
   static String _fnvHex(String input) {
-    var hash = 0x811c9dc5;
-    for (final unit in input.codeUnits) {
-      hash ^= unit;
-      hash = (hash * 0x01000193) & 0xFFFFFFFF;
+    final bytes = utf8.encode(input);
+    var h1 = 0x811c9dc5;
+    var h2 = 0x9e3779b9;
+    for (final b in bytes) {
+      h1 = ((h1 ^ b) * 0x01000193) & 0xFFFFFFFF;
+      h2 = ((h2 ^ (b + 31)) * 0x85ebca6b) & 0xFFFFFFFF;
     }
-    return hash.toRadixString(16).padLeft(8, '0');
+    return '${h1.toRadixString(16).padLeft(8, '0')}'
+        '${h2.toRadixString(16).padLeft(8, '0')}';
   }
 
   String _cleanError(Object error) {

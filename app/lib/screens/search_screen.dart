@@ -8,7 +8,6 @@ import 'package:flutter/services.dart';
 import '../backend.dart';
 import '../models.dart';
 import '../play.dart';
-import '../routes/card_zoom_route.dart';
 import '../routes/page_transitions.dart';
 import '../services/extension_settings.dart';
 import '../services/library_store.dart';
@@ -36,7 +35,7 @@ enum _SearchSortOption {
 }
 
 /// Full-featured inline Search tab:
-/// - Large collapsing `Search` header with trailing circular settings button
+/// - Large collapsing `Search` header
 /// - 44dp frosted translucent search capsule with leading provider picker &
 ///   trailing paste / clear buttons
 /// - Empty state (focused or unfocused): artwork-backed `Recent` access list
@@ -48,12 +47,10 @@ enum _SearchSortOption {
 ///   album/playlist cards & rows.
 class SearchScreen extends StatefulWidget {
   final BackendClient backend;
-  final VoidCallback? onOpenSettings;
 
   const SearchScreen({
     super.key,
     required this.backend,
-    this.onOpenSettings,
   });
 
   @override
@@ -149,6 +146,11 @@ class _SearchScreenState extends State<SearchScreen>
 
     if (_activeSearchInput != null && _activeSearchInput != text) {
       _activeSearchInput = null;
+    }
+    if (text.length < _minLiveSearchChars && _searchLoading) {
+      _searchSeq++;
+      _lastSearchKey = null;
+      _searchLoading = false;
     }
     if (mounted) setState(() {});
 
@@ -336,6 +338,7 @@ class _SearchScreenState extends State<SearchScreen>
       });
     } catch (error) {
       if (!mounted || seq != _searchSeq) return;
+      _lastSearchKey = null;
       setState(() {
         _searchError = '$error';
         _searchLoading = false;
@@ -348,18 +351,26 @@ class _SearchScreenState extends State<SearchScreen>
     List<Track>? queue,
     int? index,
     String? ctx,
+    String? heroTag,
+    double heroRadius = 10,
   }) {
     _focusNode.unfocus();
     unawaited(RecentAccessStore.instance.record(item));
     if (item.itemType == 'album' || item.itemType == 'playlist') {
-      pushCardPage<void>(
-        context,
-        (_) => CollectionScreen(
-          backend: widget.backend,
-          kind: item.itemType,
-          id: item.id,
-          title: item.name,
-          source: item.source.isNotEmpty ? item.source : _selectedProvider,
+      Navigator.of(context).push(
+        SteadyPageRoute<void>(
+          builder: (_) => CollectionScreen(
+            backend: widget.backend,
+            kind: item.itemType,
+            id: item.id,
+            title: item.name,
+            source: item.source.isNotEmpty ? item.source : _selectedProvider,
+            initialCoverUrl: item.coverUrl,
+            initialArtist: item.artists,
+            initialAlbumType: item.albumType,
+            heroTag: heroTag,
+            heroCardRadius: heroRadius,
+          ),
         ),
       );
       return;
@@ -512,8 +523,11 @@ class _SearchScreenState extends State<SearchScreen>
     super.build(context);
     final mediaPadding = MediaQuery.viewPaddingOf(context);
     final topPad = mediaPadding.top;
-    final bottomClearance =
+    final keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
+    final baseBottomClearance =
         math.max(topPad + 56.0, mediaPadding.bottom + 56.0) + 74 + 28;
+    final bottomClearance =
+        math.max(baseBottomClearance, keyboardInset + 24.0);
 
     final searchText = _controller.text.trim();
     final hasSearchInput = searchText.isNotEmpty;
@@ -524,13 +538,21 @@ class _SearchScreenState extends State<SearchScreen>
             _searchLoading ||
             _searchError != null);
     final showRecentAccess = !hasActiveSearchSurface && !_searchLoading;
-    final showEmptySearch =
-        hasActiveSearchSurface && !_searchLoading && _searchError == null && !hasActualResults;
-
     final tracks = _sorted(_ofType('track'));
     final albums = _sorted(_ofType('album'));
     final playlists = _sorted(_ofType('playlist'));
     final artists = _sorted(_ofType('artist'));
+    final hasVisibleResults = switch (_selectedFilter) {
+      'track' => tracks.isNotEmpty,
+      'album' => albums.isNotEmpty,
+      'playlist' => playlists.isNotEmpty,
+      'artist' => artists.isNotEmpty,
+      _ => hasActualResults,
+    };
+    final showEmptySearch = hasActiveSearchSurface &&
+        !_searchLoading &&
+        _searchError == null &&
+        !hasVisibleResults;
 
     final content = ListenableBuilder(
       listenable: Listenable.merge([
@@ -596,14 +618,6 @@ class _SearchScreenState extends State<SearchScreen>
       },
     );
 
-    final settingsAction = widget.onOpenSettings == null
-        ? null
-        : _CircleHeaderButton(
-            icon: Icons.person_outline_rounded,
-            tooltip: 'Settings',
-            onPressed: widget.onOpenSettings!,
-          );
-
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
       onTap: () {
@@ -629,7 +643,6 @@ class _SearchScreenState extends State<SearchScreen>
               child: BigHeader(
                 title: 'Search',
                 progress: headerProgress,
-                trailing: settingsAction,
               ),
             ),
           ],
@@ -738,13 +751,20 @@ class _SearchScreenState extends State<SearchScreen>
           child: InkWell(
             borderRadius: BorderRadius.circular(8),
             splashFactory: NoSplash.splashFactory,
-            onTap: () => _openItem(item.toSearchResult()),
+            onTap: () => _openItem(
+              item.toSearchResult(),
+              heroTag: isZoomable ? 'ns3-col-search-recent-${item.key}' : null,
+              heroRadius: 4,
+            ),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
               child: Row(
                 children: [
-                  CoverArt(
-                    key: artKey,
+                  HeroCoverArt(
+                    heroTag: isZoomable
+                        ? 'ns3-col-search-recent-${item.key}'
+                        : null,
+                    heroCardRadius: 4,
                     url: item.imageUrl,
                     size: 48,
                     radius: isArtist ? 24 : 4,
@@ -790,8 +810,10 @@ class _SearchScreenState extends State<SearchScreen>
           ),
         );
 
-    if (isZoomable) return CardZoomRow(radius: 4, builder: row);
-    return row(context, null);
+    return KeyedSubtree(
+      key: ValueKey('recent-${item.key}'),
+      child: row(context, null),
+    );
   }
 
   /* ------------------------------------------------------------------------ */
@@ -977,7 +999,7 @@ class _SearchScreenState extends State<SearchScreen>
             child: Material(
               color: scheme.surfaceContainer,
               borderRadius: BorderRadius.circular(24),
-              clipBehavior: Clip.antiAlias,
+              clipBehavior: Clip.none,
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -992,16 +1014,24 @@ class _SearchScreenState extends State<SearchScreen>
     }
 
     if (showArtists) {
-      addSection('Artists', artists, (item, idx, div) => _collectionRow(item, div));
+      addSection(
+        'Artists',
+        artists,
+        (item, idx, div) => _collectionRow(item, idx, div),
+      );
     }
     if (showAlbums) {
-      addSection('Albums', albums, (item, idx, div) => _collectionRow(item, div));
+      addSection(
+        'Albums',
+        albums,
+        (item, idx, div) => _collectionRow(item, idx, div),
+      );
     }
     if (showPlaylists) {
       addSection(
         'Playlists',
         playlists,
-        (item, idx, div) => _collectionRow(item, div),
+        (item, idx, div) => _collectionRow(item, idx, div),
       );
     }
     if (showTracks) {
@@ -1022,11 +1052,14 @@ class _SearchScreenState extends State<SearchScreen>
     return slivers;
   }
 
-  Widget _collectionRow(SearchResult item, bool showDivider) {
+  Widget _collectionRow(SearchResult item, int rowIndex, bool showDivider) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final isArtist = item.itemType == 'artist';
     final isZoomable = item.itemType == 'album' || item.itemType == 'playlist';
+    final tag = isZoomable
+        ? 'ns3-col-search-${item.itemType}-$rowIndex-${item.id}'
+        : null;
     final fallback = switch (item.itemType) {
       'artist' => Icons.person_rounded,
       'playlist' => Icons.playlist_play_rounded,
@@ -1038,65 +1071,63 @@ class _SearchScreenState extends State<SearchScreen>
             ? 'Playlist'
             : (isArtist ? 'Artist' : 'Album'));
 
-    Widget buildRow(BuildContext context, GlobalKey? artKey) => Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            InkWell(
-              onTap: () => _openItem(item),
-              splashFactory: NoSplash.splashFactory,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                child: Row(
-                  children: [
-                    CoverArt(
-                      key: artKey,
-                      url: item.coverUrl,
-                      size: 56,
-                      radius: isArtist ? 28 : 10,
-                      fallback: fallback,
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            item.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.bodyMedium?.copyWith(
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            subtitle,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              color: scheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        InkWell(
+          onTap: () => _openItem(item, heroTag: tag, heroRadius: 10),
+          splashFactory: NoSplash.splashFactory,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            child: Row(
+              children: [
+                HeroCoverArt(
+                  heroTag: tag,
+                  heroCardRadius: 10,
+                  url: item.coverUrl,
+                  size: 56,
+                  radius: isArtist ? 28 : 10,
+                  fallback: fallback,
                 ),
-              ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        item.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        subtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
-            if (showDivider)
-              Divider(
-                height: 1,
-                thickness: 1,
-                indent: 80,
-                endIndent: 12,
-                color: scheme.outlineVariant.withValues(alpha: 0.3),
-              ),
-          ],
-        );
-
-    if (isZoomable) return CardZoomRow(radius: 10, builder: buildRow);
-    return buildRow(context, null);
+          ),
+        ),
+        if (showDivider)
+          Divider(
+            height: 1,
+            thickness: 1,
+            indent: 80,
+            endIndent: 12,
+            color: scheme.outlineVariant.withValues(alpha: 0.3),
+          ),
+      ],
+    );
   }
 
   Widget _trackRow(
@@ -1322,40 +1353,6 @@ class _FrostedSearchBar extends StatelessWidget {
   }
 }
 
-class _CircleHeaderButton extends StatelessWidget {
-  final IconData icon;
-  final String tooltip;
-  final VoidCallback onPressed;
-
-  const _CircleHeaderButton({
-    required this.icon,
-    required this.tooltip,
-    required this.onPressed,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final dark = scheme.brightness == Brightness.dark;
-    return SizedBox.square(
-      dimension: 40,
-      child: Material(
-        color: dark
-            ? Colors.white.withValues(alpha: 0.12)
-            : Colors.black.withValues(alpha: 0.06),
-        shape: const CircleBorder(),
-        clipBehavior: Clip.antiAlias,
-        child: IconButton(
-          tooltip: tooltip,
-          padding: EdgeInsets.zero,
-          onPressed: onPressed,
-          icon: Icon(icon, size: 22, color: scheme.onSurface),
-        ),
-      ),
-    );
-  }
-}
-
 /* ========================================================================== */
 /* Skeleton Loaders                                                           */
 /* ========================================================================== */
@@ -1378,10 +1375,11 @@ class _SearchResultsSkeleton extends StatelessWidget {
     return Shimmer(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(16, 14, 16, 0),
-        child: Material(
-          color: scheme.surfaceContainer,
-          borderRadius: BorderRadius.circular(24),
-          clipBehavior: Clip.antiAlias,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: scheme.surfaceContainer,
+            borderRadius: BorderRadius.circular(24),
+          ),
           child: Column(
             children: [
               for (var i = 0; i < 6; i++) ...[

@@ -27,8 +27,9 @@ class ArtworkCache {
   static const int _maxPinned = 10;
   final Map<String, _PinnedEntry> _pins = {};
 
-  String? _primaryUrl;
-  String? get pinnedUrl => _primaryUrl;
+  String? _primaryFullUrl;
+  String? _primaryThumbUrl;
+  String? get pinnedUrl => _primaryFullUrl ?? _primaryThumbUrl;
 
   /// Preloads and pins both the fast 240px preview and crisp 1080px artwork
   /// for [rawUrl] using the exact cache keys requested by `_HighResArt`.
@@ -36,7 +37,8 @@ class ArtworkCache {
     final fullUrl = originalArtworkUrl(rawUrl);
     final thumbUrl = thumbnailArtworkUrl(rawUrl);
     if (fullUrl.isEmpty && thumbUrl.isEmpty) return;
-    _primaryUrl = fullUrl.isNotEmpty ? fullUrl : thumbUrl;
+    _primaryFullUrl = fullUrl.isNotEmpty ? fullUrl : null;
+    _primaryThumbUrl = thumbUrl.isNotEmpty ? thumbUrl : null;
     if (thumbUrl.isNotEmpty) {
       _ensurePinned(
         key: 'thumb|$thumbUrl',
@@ -131,9 +133,12 @@ class ArtworkCache {
 
   void _trim() {
     while (_pins.length > _maxPinned) {
-      final primary = _primaryUrl;
+      final primaryFull = _primaryFullUrl;
+      final primaryThumb = _primaryThumbUrl;
       final oldestKey = _pins.keys.firstWhere(
-        (k) => primary == null || !k.endsWith('|$primary'),
+        (k) =>
+            (primaryFull == null || k != 'full|$primaryFull') &&
+            (primaryThumb == null || k != 'thumb|$primaryThumb'),
         orElse: () => _pins.keys.first,
       );
       final removed = _pins.remove(oldestKey);
@@ -147,7 +152,8 @@ class ArtworkCache {
       entry.dispose();
     }
     _pins.clear();
-    _primaryUrl = null;
+    _primaryFullUrl = null;
+    _primaryThumbUrl = null;
   }
 }
 

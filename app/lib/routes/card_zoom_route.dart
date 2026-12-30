@@ -278,19 +278,23 @@ class CardZoomPageRoute<T> extends PageRoute<T> with SteadyStartRoute<T> {
 
   void _startDrag() {
     if (_dragging) return;
+    final navigator = this.navigator;
+    if (navigator == null || controller == null) return;
     _dragging = true;
     _releasedAt = null;
-    navigator!.didStartUserGesture();
+    navigator.didStartUserGesture();
   }
 
   void _dragBy(double delta) {
-    if (_dragging && isCurrent) controller!.value -= delta;
+    final ctrl = controller;
+    if (_dragging && isCurrent && ctrl != null) ctrl.value -= delta;
   }
 
   void _release(double velocity) {
-    if (!_dragging) return;
+    final ctrl = controller;
+    if (!_dragging || ctrl == null) return;
     _endDrag(
-      pop: velocity.abs() >= 1 ? velocity > 0 : controller!.value < 0.5,
+      pop: velocity.abs() >= 1 ? velocity > 0 : ctrl.value < 0.5,
       velocity: -velocity,
     );
   }
@@ -298,16 +302,26 @@ class CardZoomPageRoute<T> extends PageRoute<T> with SteadyStartRoute<T> {
   void _endDrag({required bool pop, double velocity = 0}) {
     if (!_dragging) return;
     _dragging = false;
-    final navigator = this.navigator!;
-    _releasedAt = controller!.value;
-    if (pop && isCurrent) {
+    final navigator = this.navigator;
+    final ctrl = controller;
+    if (ctrl == null) {
+      if (navigator != null && navigator.mounted) {
+        navigator.didStopUserGesture();
+      }
+      return;
+    }
+    _releasedAt = ctrl.value;
+    if (pop && isCurrent && navigator != null) {
       _releaseVelocity = math.min(velocity, 0);
       navigator.pop();
     } else if (isActive) {
       _releaseVelocity = math.max(velocity, 0);
-      controller!.animateWith(createSimulation(forward: true)!);
+      final sim = createSimulation(forward: true);
+      if (sim != null) ctrl.animateWith(sim);
     }
-    navigator.didStopUserGesture();
+    if (navigator != null && navigator.mounted) {
+      navigator.didStopUserGesture();
+    }
   }
 
   void _abandonDrag() {
@@ -480,13 +494,21 @@ class _ZoomTransitionState extends State<_ZoomTransition> {
 
   void _handleDragStart(DragStartDetails details) => widget.route._startDrag();
 
-  void _handleDragUpdate(DragUpdateDetails details) => widget.route._dragBy(
-        _logical(details.primaryDelta! / context.size!.width),
-      );
+  void _handleDragUpdate(DragUpdateDetails details) {
+    final width = context.size?.width ?? 0;
+    final delta = details.primaryDelta;
+    if (width <= 0 || delta == null) return;
+    widget.route._dragBy(_logical(delta / width));
+  }
 
-  void _handleDragEnd(DragEndDetails details) => widget.route._release(
-        _logical(details.velocity.pixelsPerSecond.dx / context.size!.width),
-      );
+  void _handleDragEnd(DragEndDetails details) {
+    final width = context.size?.width ?? 0;
+    if (width <= 0) {
+      widget.route._release(0);
+      return;
+    }
+    widget.route._release(_logical(details.velocity.pixelsPerSecond.dx / width));
+  }
 
   void _handleDragCancel() => widget.route._release(0);
 
@@ -512,23 +534,30 @@ class _ZoomTransitionState extends State<_ZoomTransition> {
                   as RenderBox?,
               direction,
             );
-            final scale = pose.rect.width / size.width;
+            final scale = size.width > 0 ? pose.rect.width / size.width : 1.0;
+            final safeScale = (scale > 0 && scale.isFinite) ? scale : 1.0;
+            final scaledRadius = pose.radius / safeScale;
             return Stack(
               fit: StackFit.expand,
               children: [
                 ColoredBox(
                   color: Colors.black.withValues(
                     alpha: CardZoomPageRoute._scrim *
-                        route.animation!.value.clamp(0.0, 1.0),
+                        (route.animation?.value.clamp(0.0, 1.0) ?? 1.0),
                   ),
                 ),
                 Transform(
-                  transform: Matrix4.diagonal3Values(scale, scale, 1)
+                  transform: Matrix4.diagonal3Values(safeScale, safeScale, 1)
                     ..setTranslationRaw(pose.rect.left, pose.rect.top, 0),
-                  filterQuality: scale == 1 ? null : FilterQuality.low,
+                  filterQuality: safeScale == 1 ? null : FilterQuality.low,
                   child: ClipRRect(
-                    clipBehavior: pose.radius > 0 ? Clip.antiAlias : Clip.none,
-                    borderRadius: BorderRadius.circular(pose.radius / scale),
+                    clipBehavior:
+                        scaledRadius > 0 ? Clip.antiAlias : Clip.none,
+                    borderRadius: BorderRadius.circular(
+                      scaledRadius.isFinite && scaledRadius > 0
+                          ? scaledRadius
+                          : 0,
+                    ),
                     child: Opacity(
                       opacity: pose.opacity,
                       child: RepaintBoundary(child: widget.child),

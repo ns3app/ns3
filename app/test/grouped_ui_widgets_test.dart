@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:ns3/main.dart';
 import 'package:ns3/widgets/grouped_ui_widgets.dart';
 
 void main() {
@@ -87,6 +88,38 @@ void main() {
       await tester.tap(find.text('Albums'));
       await tester.pump();
       expect(selected, 'album');
+    },
+  );
+
+  testWidgets(
+    'connectedSurfaceColor avoids near-black OLED smear fill in AMOLED mode',
+    (tester) async {
+      Color? amoledCard;
+      Color? normalDarkCard;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ns3Theme(Brightness.dark, const Color(0xFFD7F36B), true),
+          home: Builder(
+            builder: (context) {
+              amoledCard = connectedSurfaceColor(context);
+              return const SizedBox.shrink();
+            },
+          ),
+        ),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ns3Theme(Brightness.dark, const Color(0xFFD7F36B), false),
+          home: Builder(
+            builder: (context) {
+              normalDarkCard = connectedSurfaceColor(context);
+              return const SizedBox.shrink();
+            },
+          ),
+        ),
+      );
+      expect(amoledCard, const Color(0xFF1F1F23));
+      expect(normalDarkCard, isNot(const Color(0xFF141414)));
     },
   );
 }

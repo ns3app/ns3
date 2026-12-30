@@ -9,6 +9,7 @@ import '../models.dart';
 import '../paths.dart' as paths;
 import 'app_log.dart';
 import 'library_store.dart';
+import 'provider_guard.dart';
 
 /// Cache usage snapshot displayed in Settings.
 class CacheStats {
@@ -82,14 +83,31 @@ class SongCacheManager {
     return dir;
   }
 
-  String _safeId(String trackId) =>
-      trackId.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+  String _safeId(String trackId) {
+    // Keep cache directory names bounded, collision-resistant, and impossible
+    // to resolve to '.' or '..'.
+    final sanitized = trackId
+        .replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_')
+        .replaceAll(RegExp(r'^\.+'), '');
+    final prefix = sanitized.isEmpty
+        ? 'track'
+        : (sanitized.length > 48 ? sanitized.substring(0, 48) : sanitized);
+    var hash = 0x811c9dc5;
+    for (final unit in utf8.encode(trackId)) {
+      hash ^= unit;
+      hash = (hash * 0x01000193) & 0xffffffff;
+    }
+    return '${prefix}_${hash.toRadixString(16).padLeft(8, '0')}';
+  }
 
   Future<Directory> _trackDir(String trackId) async {
     final root = await _root();
-    return Directory(
-      '${root.path}${Platform.pathSeparator}${_safeId(trackId)}',
-    );
+    final safe = _safeId(trackId);
+    final dir = Directory('${root.path}${Platform.pathSeparator}$safe');
+    if (dir.parent.path != root.path) {
+      throw StateError('Invalid cache path for $trackId');
+    }
+    return dir;
   }
 
   Future<File> _completeMarker(String trackId) async => File(
@@ -128,13 +146,17 @@ class SongCacheManager {
 
   /// Fast synchronous check for UI badges (updated as tracks finish caching).
   bool isCachedSync(String trackId, {String source = ''}) =>
+      !isOnlineOnlySource(source) &&
       _cachedIds.contains(_safeId(cacheKey(trackId, source: source)));
 
   bool isCachingSync(String trackId, {String source = ''}) =>
+      !isOnlineOnlySource(source) &&
       _inflight.containsKey(cacheKey(trackId, source: source));
 
   double progressOf(String trackId, {String source = ''}) =>
-      progress.value[cacheKey(trackId, source: source)] ?? 0;
+      isOnlineOnlySource(source)
+          ? 0
+          : progress.value[cacheKey(trackId, source: source)] ?? 0;
 
   void _setProgress(String trackId, double? value) {
     final next = Map<String, double>.from(progress.value);
@@ -149,6 +171,7 @@ class SongCacheManager {
 
   /// Returns a local playable source for [trackId] when fully cached.
   Future<CachedAudio?> getCached(String trackId, {String source = ''}) async {
+    if (isOnlineOnlySource(source)) return null;
     final key = cacheKey(trackId, source: source);
     try {
       final marker = await _completeMarker(key);
@@ -183,6 +206,7 @@ class SongCacheManager {
 
   /// Detailed cache snapshot for a single track (used by Song Details sheet).
   Future<TrackCacheInfo> trackInfo(String trackId, {String source = ''}) async {
+    if (isOnlineOnlySource(source)) return const TrackCacheInfo();
     final key = cacheKey(trackId, source: source);
     final caching = _inflight.containsKey(key);
     final prog = progressOf(trackId, source: source);
@@ -238,6 +262,9 @@ class SongCacheManager {
     }
   }
 
+  final Map<String, int> _cacheGen = {};
+  int _globalGen = 0;
+
   /// Caches [info] for [trackId] in the background. Safe to call repeatedly.
   void prefetch(
     String trackId,
@@ -246,26 +273,48 @@ class SongCacheManager {
     bool force = false,
     Set<String> keep = const {},
   }) {
+    if (isOnlineOnlySource(source)) return;
     if (trackId.isEmpty || !info.success || !info.hasPlayableUri) return;
     final key = cacheKey(trackId, source: source);
-    if (_inflight.containsKey(key) && !force) return;
+    if (_inflight.containsKey(key)) return;
     if (!force && _cachedIds.contains(_safeId(key))) return;
+    final gen = (_cacheGen[key] ?? 0) + 1;
+    _cacheGen[key] = gen;
+    final globalGen = _globalGen;
     _setProgress(key, 0.01);
-    _inflight[key] = _cache(key, info, keep: keep).whenComplete(() {
-      _inflight.remove(key);
-      _setProgress(key, null);
+    late final Future<void> job;
+    job = _cache(
+      key,
+      info,
+      force: force,
+      gen: gen,
+      globalGen: globalGen,
+      keep: keep,
+    ).whenComplete(() {
+      if (identical(_inflight[key], job)) {
+        _inflight.remove(key);
+        _setProgress(key, null);
+      }
     });
+    _inflight[key] = job;
   }
+
+  bool _isStale(String key, int gen, int globalGen) =>
+      _globalGen != globalGen || _cacheGen[key] != gen;
 
   Future<void> _cache(
     String trackId,
     StreamInfo info, {
+    bool force = false,
+    required int gen,
+    required int globalGen,
     Set<String> keep = const {},
   }) async {
     try {
       await init();
+      if (_isStale(trackId, gen, globalGen)) return;
       final marker = await _completeMarker(trackId);
-      if (await marker.exists()) {
+      if (!force && await marker.exists()) {
         _cachedIds.add(_safeId(trackId));
         await marker.writeAsString(DateTime.now().toIso8601String());
         return;
@@ -274,19 +323,24 @@ class SongCacheManager {
       if (await dir.exists()) {
         await dir.delete(recursive: true);
       }
+      if (_isStale(trackId, gen, globalGen)) return;
       await dir.create(recursive: true);
 
       if (info.isHls) {
         final playlistUrl =
             info.hlsUrl.isNotEmpty ? info.hlsUrl : info.hlsMasterUrl;
         if (playlistUrl.isEmpty) return;
-        await _cacheHls(trackId, playlistUrl, info.userAgent, dir);
+        await _cacheHls(trackId, playlistUrl, info, dir);
       } else if (info.url.isNotEmpty) {
         await _cacheProgressive(trackId, info, dir);
       } else {
         return;
       }
 
+      if (_isStale(trackId, gen, globalGen)) {
+        if (await dir.exists()) await dir.delete(recursive: true);
+        return;
+      }
       await (await _completeMarker(trackId)).writeAsString(
         DateTime.now().toIso8601String(),
       );
@@ -310,7 +364,7 @@ class SongCacheManager {
   Future<void> _cacheHls(
     String trackId,
     String playlistUrl,
-    String userAgent,
+    StreamInfo info,
     Directory dir,
   ) async {
     final baseUri = Uri.parse(playlistUrl);
@@ -318,7 +372,14 @@ class SongCacheManager {
       ..connectionTimeout = const Duration(seconds: 15)
       ..maxConnectionsPerHost = _hlsConcurrency;
     try {
-      final playlistText = await _getText(client, baseUri, userAgent);
+      final fetched = await _getText(
+        client,
+        baseUri,
+        info.userAgent,
+        headers: info.headers,
+      );
+      final playlistText = fetched.body;
+      final resolvedBase = fetched.finalUri;
       if (playlistText.contains('#EXT-X-STREAM-INF')) {
         throw Exception('Cannot cache HLS master playlist directly');
       }
@@ -340,9 +401,9 @@ class SongCacheManager {
         if (trimmed.startsWith('#')) {
           if (trimmed.startsWith('#EXT-X-MAP:') ||
               trimmed.startsWith('#EXT-X-KEY:')) {
-            final match = uriRegex.firstMatch(trimmed);
+            final match = uriRegex.firstMatch(line);
             if (match != null) {
-              final resolved = baseUri.resolve(match.group(1)!);
+              final resolved = resolvedBase.resolve(match.group(1)!);
               final name = 'aux_${auxIndex.toString().padLeft(2, '0')}.bin';
               auxIndex++;
               final file = File('${dir.path}${Platform.pathSeparator}$name');
@@ -357,7 +418,7 @@ class SongCacheManager {
           continue;
         }
 
-        final resolved = baseUri.resolve(trimmed);
+        final resolved = resolvedBase.resolve(trimmed);
         final ext = resolved.path.toLowerCase().endsWith('.m4s') ? 'm4s' : 'ts';
         final name = 'seg_${segIndex.toString().padLeft(4, '0')}.$ext';
         segIndex++;
@@ -382,7 +443,13 @@ class SongCacheManager {
             if (idx >= jobs.length) break;
             final job = jobs[idx];
             try {
-              await _downloadToFile(client, job.uri, job.file, userAgent);
+              await _downloadToFile(
+                client,
+                job.uri,
+                job.file,
+                info.userAgent,
+                headers: info.headers,
+              );
               completed++;
               _setProgress(trackId, completed / jobs.length);
             } catch (e) {
@@ -420,6 +487,7 @@ class SongCacheManager {
         Uri.parse(info.url),
         file,
         info.userAgent,
+        headers: info.headers,
         onProgress: (ratio) => _setProgress(trackId, ratio),
       );
     } finally {
@@ -427,23 +495,74 @@ class SongCacheManager {
     }
   }
 
-  Future<String> _getText(
-    HttpClient client,
-    Uri uri,
+  void _applyCacheHeaders(
+    HttpClientRequest req,
     String userAgent,
-  ) async {
-    final req = await client.getUrl(uri).timeout(const Duration(seconds: 20));
+    Map<String, String> headers, {
+    required bool sameOrigin,
+  }) {
+    for (final entry in headers.entries) {
+      final k = entry.key.toLowerCase();
+      if (k.isEmpty || k == 'accept-encoding') continue;
+      if (!sameOrigin && (k == 'authorization' || k == 'cookie')) continue;
+      req.headers.set(entry.key, entry.value);
+    }
     if (userAgent.isNotEmpty) {
       req.headers.set(HttpHeaders.userAgentHeader, userAgent);
     }
-    final res = await req.close().timeout(const Duration(seconds: 20));
+    req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+  }
+
+  Future<({HttpClientResponse response, Uri finalUri})> _openCacheGet(
+    HttpClient client,
+    Uri uri,
+    String userAgent,
+    Map<String, String> headers,
+  ) async {
+    var current = uri;
+    var sameOrigin = true;
+    for (var hop = 0; hop <= 5; hop++) {
+      sameOrigin = sameOrigin &&
+          current.scheme == uri.scheme &&
+          current.host == uri.host &&
+          current.port == uri.port;
+      final req = await client.getUrl(current).timeout(const Duration(seconds: 20));
+      req.followRedirects = false;
+      _applyCacheHeaders(req, userAgent, headers, sameOrigin: sameOrigin);
+      final res = await req.close().timeout(const Duration(seconds: 25));
+      final status = res.statusCode;
+      final redirect = status == 301 ||
+          status == 302 ||
+          status == 303 ||
+          status == 307 ||
+          status == 308;
+      if (!redirect) return (response: res, finalUri: current);
+      final loc = res.headers.value(HttpHeaders.locationHeader);
+      await res.drain<void>().timeout(const Duration(seconds: 3)).catchError((_) {});
+      if (loc == null || loc.isEmpty || hop == 5) {
+        throw Exception('HTTP $status redirect failed');
+      }
+      current = current.resolve(loc);
+    }
+    throw Exception('Too many redirects');
+  }
+
+  Future<({String body, Uri finalUri})> _getText(
+    HttpClient client,
+    Uri uri,
+    String userAgent, {
+    Map<String, String> headers = const {},
+  }) async {
+    final opened = await _openCacheGet(client, uri, userAgent, headers);
+    final res = opened.response;
     if (res.statusCode != 200) {
       throw Exception('HTTP ${res.statusCode} for playlist');
     }
-    return res
-        .transform(utf8.decoder)
+    final body = await res
+        .transform(const Utf8Decoder(allowMalformed: true))
         .join()
         .timeout(const Duration(seconds: 25));
+    return (body: body, finalUri: opened.finalUri);
   }
 
   Future<void> _downloadToFile(
@@ -451,13 +570,11 @@ class SongCacheManager {
     Uri uri,
     File file,
     String userAgent, {
+    Map<String, String> headers = const {},
     void Function(double ratio)? onProgress,
   }) async {
-    final req = await client.getUrl(uri).timeout(const Duration(seconds: 20));
-    if (userAgent.isNotEmpty) {
-      req.headers.set(HttpHeaders.userAgentHeader, userAgent);
-    }
-    final res = await req.close().timeout(const Duration(seconds: 25));
+    final opened = await _openCacheGet(client, uri, userAgent, headers);
+    final res = opened.response;
     if (res.statusCode != 200) {
       throw Exception('HTTP ${res.statusCode}');
     }
@@ -557,7 +674,11 @@ class SongCacheManager {
 
   /// Removes a single cached track directory.
   Future<void> remove(String trackId, {String source = ''}) async {
+    if (isOnlineOnlySource(source)) return;
     final key = cacheKey(trackId, source: source);
+    _cacheGen[key] = (_cacheGen[key] ?? 0) + 1;
+    _inflight.remove(key);
+    _setProgress(key, null);
     _cachedIds.remove(_safeId(key));
     try {
       final dir = await _trackDir(key);
@@ -569,6 +690,9 @@ class SongCacheManager {
 
   /// Clear all cached audio.
   Future<void> clear() async {
+    _globalGen++;
+    _inflight.clear();
+    progress.value = const {};
     _cachedIds.clear();
     try {
       final root = await _root();

@@ -72,17 +72,29 @@ class RecentAccessStore extends ChangeNotifier {
 
   final List<RecentAccessItem> _items = [];
   bool _loaded = false;
+  Future<void>? _loadFuture;
+  Future<void> _saveTail = Future<void>.value();
 
   List<RecentAccessItem> get items => List.unmodifiable(_items);
 
   Future<String> _dataDir() async => debugBaseDirectory ?? await filesDir();
 
-  Future<void> load() async {
-    if (_loaded) return;
-    _loaded = true;
+  Future<void> load() {
+    if (_loaded) return Future<void>.value();
+    final existing = _loadFuture;
+    if (existing != null) return existing;
+    final future = _readFromDisk().whenComplete(() => _loadFuture = null);
+    _loadFuture = future;
+    return future;
+  }
+
+  Future<void> _readFromDisk() async {
     try {
       final file = File('${await _dataDir()}/recent_access.json');
-      if (!await file.exists()) return;
+      if (!await file.exists()) {
+        _loaded = true;
+        return;
+      }
       final decoded = jsonDecode(await file.readAsString());
       if (decoded is List) {
         _items
@@ -96,10 +108,12 @@ class RecentAccessStore extends ChangeNotifier {
         notifyListeners();
       }
     } catch (_) {}
+    _loaded = true;
   }
 
   Future<void> record(SearchResult item) async {
     if (item.id.isEmpty || item.name.isEmpty) return;
+    await load();
     final entry = RecentAccessItem(
       id: item.id,
       name: item.name,
@@ -119,6 +133,7 @@ class RecentAccessStore extends ChangeNotifier {
   }
 
   Future<void> remove(RecentAccessItem item) async {
+    await load();
     final before = _items.length;
     _items.removeWhere((e) => e.key == item.key);
     if (_items.length == before) return;
@@ -127,22 +142,24 @@ class RecentAccessStore extends ChangeNotifier {
   }
 
   Future<void> clear() async {
+    await load();
     if (_items.isEmpty) return;
     _items.clear();
     notifyListeners();
     await _save();
   }
 
-  Future<void> _save() async {
-    try {
-      final base = await _dataDir();
-      final tmp = File('$base/recent_access.json.tmp');
-      final target = File('$base/recent_access.json');
-      await tmp.writeAsString(
-        jsonEncode(_items.map((e) => e.toJson()).toList()),
-        flush: true,
-      );
-      await tmp.rename(target.path);
-    } catch (_) {}
+  Future<void> _save() {
+    final snapshot = _items.map((e) => e.toJson()).toList(growable: false);
+    _saveTail = _saveTail.then<void>((_) {}, onError: (_) {}).then((_) async {
+      try {
+        final base = await _dataDir();
+        final tmp = File('$base/recent_access.json.tmp');
+        final target = File('$base/recent_access.json');
+        await tmp.writeAsString(jsonEncode(snapshot), flush: true);
+        await tmp.rename(target.path);
+      } catch (_) {}
+    });
+    return _saveTail;
   }
 }

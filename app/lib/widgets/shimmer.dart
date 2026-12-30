@@ -51,8 +51,13 @@ class _ShimmerState extends State<Shimmer> with SingleTickerProviderStateMixin {
 /// Skeleton rows shown while a track list loads.
 class TrackListSkeleton extends StatelessWidget {
   final int count;
+  final bool shrinkWrap;
 
-  const TrackListSkeleton({super.key, this.count = 8});
+  const TrackListSkeleton({
+    super.key,
+    this.count = 8,
+    this.shrinkWrap = false,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -67,13 +72,7 @@ class TrackListSkeleton extends StatelessWidget {
           ),
         );
 
-    return Shimmer(
-      child: ListView.separated(
-        physics: const NeverScrollableScrollPhysics(),
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        itemCount: count,
-        separatorBuilder: (_, __) => const SizedBox(height: 14),
-        itemBuilder: (_, __) => Row(
+    Widget buildRow() => Row(
           children: [
             block(48, 48),
             const SizedBox(width: 12),
@@ -88,7 +87,32 @@ class TrackListSkeleton extends StatelessWidget {
               ),
             ),
           ],
+        );
+
+    if (shrinkWrap) {
+      return Shimmer(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (var i = 0; i < count; i++) ...[
+                if (i > 0) const SizedBox(height: 14),
+                buildRow(),
+              ],
+            ],
+          ),
         ),
+      );
+    }
+
+    return Shimmer(
+      child: ListView.separated(
+        physics: const NeverScrollableScrollPhysics(),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        itemCount: count,
+        separatorBuilder: (_, __) => const SizedBox(height: 14),
+        itemBuilder: (_, __) => buildRow(),
       ),
     );
   }

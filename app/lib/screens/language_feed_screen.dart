@@ -5,7 +5,7 @@ import 'package:flutter/material.dart';
 import '../backend.dart';
 import '../models.dart';
 import '../play.dart';
-import '../routes/card_zoom_route.dart';
+import '../routes/page_transitions.dart';
 import '../services/library_store.dart';
 import '../services/player_controller.dart';
 import '../widgets/common.dart';
@@ -39,6 +39,7 @@ class _LanguageFeedScreenState extends State<LanguageFeedScreen> {
   List<SearchResult> _albums = const [];
   bool _loading = true;
   String? _error;
+  int _loadSeq = 0;
 
   @override
   void initState() {
@@ -50,6 +51,7 @@ class _LanguageFeedScreenState extends State<LanguageFeedScreen> {
     required bool forceRefresh,
     required bool showSkeleton,
   }) async {
+    final seq = ++_loadSeq;
     if (mounted && showSkeleton) {
       setState(() {
         _loading = true;
@@ -92,7 +94,7 @@ class _LanguageFeedScreenState extends State<LanguageFeedScreen> {
           }
         }
       }
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _songs = songs;
         _albums = albums;
@@ -100,7 +102,7 @@ class _LanguageFeedScreenState extends State<LanguageFeedScreen> {
         _error = null;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _error = '$e';
         _loading = false;
@@ -283,35 +285,44 @@ class _LanguageFeedScreenState extends State<LanguageFeedScreen> {
                                         const SizedBox(width: 14),
                                     itemBuilder: (context, index) {
                                       final item = _albums[index];
-                                      return CardZoomSource(
-                                        radius: 12,
-                                        child: SizedBox(
-                                          width: 154,
-                                          child: InkWell(
-                                            borderRadius:
-                                                BorderRadius.circular(12),
-                                            splashFactory:
-                                                NoSplash.splashFactory,
-                                            onTap: () => pushCardPage<void>(
-                                              context,
-                                              (_) => CollectionScreen(
+                                      final heroTag =
+                                          'ns3-col-lang-${widget.language}-$index-${item.id}';
+                                      return SizedBox(
+                                        width: 154,
+                                        child: InkWell(
+                                          borderRadius:
+                                              BorderRadius.circular(12),
+                                          splashFactory: NoSplash.splashFactory,
+                                          onTap: () =>
+                                              Navigator.of(context).push(
+                                            SteadyPageRoute<void>(
+                                              builder: (_) => CollectionScreen(
                                                 backend: widget.backend,
                                                 kind: 'album',
                                                 id: item.id,
                                                 title: item.name,
                                                 source: item.source,
+                                                initialCoverUrl: item.coverUrl,
+                                                initialArtist: item.artists,
+                                                initialAlbumType:
+                                                    item.albumType,
+                                                heroTag: heroTag,
+                                                heroCardRadius: 12,
                                               ),
                                             ),
-                                            child: Column(
-                                              crossAxisAlignment:
-                                                  CrossAxisAlignment.start,
-                                              children: [
-                                                CoverArt(
-                                                  url: item.coverUrl,
-                                                  size: 154,
-                                                  radius: 12,
-                                                  fallback: Icons.album_rounded,
-                                                ),
+                                          ),
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              HeroCoverArt(
+                                                heroTag: heroTag,
+                                                heroCardRadius: 12,
+                                                url: item.coverUrl,
+                                                size: 154,
+                                                radius: 12,
+                                                fallback: Icons.album_rounded,
+                                              ),
                                                 const SizedBox(height: 8),
                                                 Text(
                                                   item.name,
@@ -342,7 +353,6 @@ class _LanguageFeedScreenState extends State<LanguageFeedScreen> {
                                               ],
                                             ),
                                           ),
-                                        ),
                                       );
                                     },
                                   ),

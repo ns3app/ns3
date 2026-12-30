@@ -76,6 +76,7 @@ class ExtensionSession {
   }) async {
     final receive = ReceivePort();
     final errorPort = ReceivePort();
+    final exitPort = ReceivePort();
     final session = ExtensionSession._(
       name,
       extensionPath,
@@ -98,9 +99,26 @@ class ExtensionSession {
         ),
         debugName: 'ns3-$name',
         onError: errorPort.sendPort,
+        onExit: exitPort.sendPort,
       );
       errorPort.listen((message) {
         log('error', 'extension:$name', 'isolate error: $message');
+        final err = Exception('Extension isolate error: $message');
+        if (!session._ready.isCompleted) {
+          session._ready.completeError(err);
+        }
+      });
+      exitPort.listen((_) {
+        if (!session._disposed) {
+          final err = StateError('Extension $name isolate exited unexpectedly');
+          log('error', 'extension:$name', '$err');
+          if (!session._ready.isCompleted) {
+            session._ready.completeError(err);
+          }
+          session._disposed = true;
+          session._disposeResources(err);
+        }
+        exitPort.close();
       });
       await session._ready.future;
       return session;
@@ -112,6 +130,7 @@ class ExtensionSession {
         error,
         stack,
       );
+      exitPort.close();
       session._disposeResources(error);
       rethrow;
     }
@@ -164,8 +183,10 @@ class ExtensionSession {
   Future<dynamic> call(String method, [List<dynamic> args = const []]) async {
     if (_disposed) throw StateError('Extension $name session is disposed');
     final stopwatch = Stopwatch()..start();
+    final summary = _argsSummary(method, args);
     try {
       final send = await _ready.future;
+      if (_disposed) throw StateError('Extension $name session is disposed');
       final id = _nextId++;
       final completer = Completer<dynamic>();
       _pending[id] = completer;
@@ -174,14 +195,14 @@ class ExtensionSession {
       _log(
         'debug',
         'backend:$name',
-        '$method ok (${stopwatch.elapsedMilliseconds}ms)${_argsSummary(args)}',
+        '$method ok (${stopwatch.elapsedMilliseconds}ms)$summary',
       );
       return result;
     } catch (error, stack) {
       _log(
         'error',
         'backend:$name',
-        '$method failed (${stopwatch.elapsedMilliseconds}ms)${_argsSummary(args)}',
+        '$method failed (${stopwatch.elapsedMilliseconds}ms)$summary',
         error,
         stack,
       );
@@ -189,8 +210,15 @@ class ExtensionSession {
     }
   }
 
-  String _argsSummary(List<dynamic> args) {
+  String _argsSummary(String method, List<dynamic> args) {
     if (args.isEmpty) return '';
+    // Never write credentials/access tokens or config values into persistent logs.
+    if (method == '__initialize') {
+      final keys = args.first is Map
+          ? (args.first as Map).keys.map((k) => '$k').join(',')
+          : 'config';
+      return ' keys=[$keys]';
+    }
     String text;
     try {
       text = jsonEncode(args);
@@ -339,10 +367,15 @@ class _NativeBackend {
       final handle = _load(pathPtr, dirPtr);
       if (handle == nullptr) {
         final errorPtr = _lastError();
-        final message = errorPtr == nullptr
-            ? 'Unknown native error'
-            : errorPtr.toDartString();
-        if (errorPtr != nullptr) _free(errorPtr);
+        if (errorPtr == nullptr) {
+          throw Exception('Unknown native error');
+        }
+        String message;
+        try {
+          message = errorPtr.toDartString();
+        } finally {
+          _free(errorPtr);
+        }
         throw Exception(message);
       }
       _handle = handle;
@@ -354,9 +387,11 @@ class _NativeBackend {
     if (handle == null) throw StateError('Extension is not loaded');
     final pointer = _manifest(handle);
     if (pointer == nullptr) return '{}';
-    final text = pointer.toDartString();
-    _free(pointer);
-    return text;
+    try {
+      return pointer.toDartString();
+    } finally {
+      _free(pointer);
+    }
   }
 
   dynamic call(String method, List<dynamic> args) {
@@ -383,15 +418,23 @@ class _NativeBackend {
     if (handle == null) throw StateError('Extension is not loaded');
     final pointer = _settings(handle);
     if (pointer == nullptr) return {};
-    final text = pointer.toDartString();
-    _free(pointer);
+    final String text;
+    try {
+      text = pointer.toDartString();
+    } finally {
+      _free(pointer);
+    }
     return Map<String, dynamic>.from(jsonDecode(text) as Map);
   }
 
   dynamic _decodeEnvelope(Pointer<Utf8> resultPtr) {
     if (resultPtr == nullptr) throw StateError('Native call returned null');
-    final text = resultPtr.toDartString();
-    _free(resultPtr);
+    final String text;
+    try {
+      text = resultPtr.toDartString();
+    } finally {
+      _free(resultPtr);
+    }
     final envelope = jsonDecode(text) as Map<String, dynamic>;
     if (envelope['ok'] != true) {
       throw Exception(envelope['error'] ?? 'Extension call failed');

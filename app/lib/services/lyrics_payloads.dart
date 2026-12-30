@@ -510,7 +510,9 @@ class LyricsPayloads {
     final tagRe = RegExp(r'<(/?)([a-zA-Z0-9]+)\b([^>]*)>');
     final sections = <String>[];
 
+    var lastClosedEnd = 0;
     for (final open in openRe.allMatches(html)) {
+      if (open.start < lastClosedEnd) continue;
       var depth = 1;
       var skipDepth = 0;
       var cursor = open.end;
@@ -547,6 +549,7 @@ class LyricsPayloads {
             depth--;
             if (depth == 0) {
               cursor = tag.end;
+              lastClosedEnd = tag.end;
               break;
             }
           }
@@ -566,7 +569,6 @@ class LyricsPayloads {
   }
 
   static String _decodeHtmlEntities(String input) => input
-      .replaceAll('&amp;', '&')
       .replaceAll('&lt;', '<')
       .replaceAll('&gt;', '>')
       .replaceAll('&quot;', '"')
@@ -576,10 +578,15 @@ class LyricsPayloads {
       .replaceAll('&nbsp;', ' ')
       .replaceAllMapped(RegExp(r'&#(\d+);'), (m) {
         final code = int.tryParse(m.group(1)!);
-        return code != null ? String.fromCharCode(code) : m.group(0)!;
+        return (code != null && code >= 0 && code <= 0x10FFFF)
+            ? String.fromCharCode(code)
+            : m.group(0)!;
       })
       .replaceAllMapped(RegExp(r'&#x([0-9a-fA-F]+);'), (m) {
         final code = int.tryParse(m.group(1)!, radix: 16);
-        return code != null ? String.fromCharCode(code) : m.group(0)!;
-      });
+        return (code != null && code >= 0 && code <= 0x10FFFF)
+            ? String.fromCharCode(code)
+            : m.group(0)!;
+      })
+      .replaceAll('&amp;', '&');
 }

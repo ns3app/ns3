@@ -5,7 +5,7 @@ import 'package:flutter/material.dart';
 import '../backend.dart';
 import '../models.dart';
 import '../play.dart';
-import '../routes/card_zoom_route.dart';
+import '../routes/page_transitions.dart';
 import '../services/player_controller.dart';
 import '../widgets/common.dart';
 import '../widgets/cover_art.dart';
@@ -39,6 +39,7 @@ class _ArtistScreenState extends State<ArtistScreen> {
   Artist? _artist;
   String? _error;
   bool _loading = true;
+  int _loadSeq = 0;
 
   @override
   void initState() {
@@ -47,6 +48,7 @@ class _ArtistScreenState extends State<ArtistScreen> {
   }
 
   Future<void> _load({bool showSkeleton = true}) async {
+    final seq = ++_loadSeq;
     if (mounted && showSkeleton && !_loading) {
       setState(() {
         _loading = true;
@@ -61,13 +63,13 @@ class _ArtistScreenState extends State<ArtistScreen> {
         source: widget.source,
       );
       final artist = Artist.fromJson(Map<String, dynamic>.from(raw as Map));
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _artist = artist;
         _loading = false;
       });
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _error = '$error';
         _loading = false;
@@ -325,21 +327,30 @@ class _ArtistScreenState extends State<ArtistScreen> {
                       itemCount: artist.albums.length,
                       itemBuilder: (context, index) {
                         final album = artist.albums[index];
+                        final heroTag =
+                            'ns3-col-artist-${artist.id}-$index-${album.id}';
                         return _AlbumCard(
                           album: album,
+                          heroTag: heroTag,
                           coverSize: coverSize,
-                          onTap: () => pushCardPage<void>(
-                            context,
-                            (_) => CollectionScreen(
-                              backend: widget.backend,
-                              kind: 'album',
-                              id: album.id,
-                              title: album.name,
-                              source: album.source.isNotEmpty
-                                  ? album.source
-                                  : (artist.source.isNotEmpty
-                                      ? artist.source
-                                      : widget.source),
+                          onTap: () => Navigator.of(context).push(
+                            SteadyPageRoute<void>(
+                              builder: (_) => CollectionScreen(
+                                backend: widget.backend,
+                                kind: 'album',
+                                id: album.id,
+                                title: album.name,
+                                source: album.source.isNotEmpty
+                                    ? album.source
+                                    : (artist.source.isNotEmpty
+                                        ? artist.source
+                                        : widget.source),
+                                initialCoverUrl: album.coverUrl,
+                                initialArtist: artist.name,
+                                initialAlbumType: album.albumType,
+                                heroTag: heroTag,
+                                heroCardRadius: 18,
+                              ),
                             ),
                           ),
                         );
@@ -357,11 +368,13 @@ class _ArtistScreenState extends State<ArtistScreen> {
 
 class _AlbumCard extends StatelessWidget {
   final AlbumRef album;
+  final String heroTag;
   final double coverSize;
   final VoidCallback onTap;
 
   const _AlbumCard({
     required this.album,
+    required this.heroTag,
     required this.coverSize,
     required this.onTap,
   });
@@ -379,18 +392,18 @@ class _AlbumCard extends StatelessWidget {
     if (album.releaseDate.isNotEmpty) parts.add(album.releaseDate);
     final subtitle = parts.isEmpty ? 'Album' : parts.join(' • ');
 
-    return CardZoomSource(
-      radius: 18,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(20),
-        onTap: onTap,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            CoverArt(
-              url: album.coverUrl,
-              size: coverSize,
-              radius: 18,
+    return InkWell(
+      borderRadius: BorderRadius.circular(20),
+      onTap: onTap,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          HeroCoverArt(
+            heroTag: heroTag,
+            heroCardRadius: 18,
+            url: album.coverUrl,
+            size: coverSize,
+            radius: 18,
               elevated: true,
               fallback: Icons.album_rounded,
             ),
@@ -414,8 +427,7 @@ class _AlbumCard extends StatelessWidget {
             ),
           ],
         ),
-      ),
-    );
+      );
   }
 }
 

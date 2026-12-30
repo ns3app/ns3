@@ -83,7 +83,7 @@ class AppLog extends ChangeNotifier {
 
   File? _file;
   String? _baseDir;
-  bool _initStarted = false;
+  Future<void>? _initFuture;
   bool _ready = false;
   bool _nativeBound = false;
   int _approxSize = 0;
@@ -102,9 +102,11 @@ class AppLog extends ChangeNotifier {
 
   /// Prepares the log file and binds native log messages. Safe to call more
   /// than once. Logging still works in memory if storage is unavailable.
-  Future<void> init() async {
-    if (_initStarted) return;
-    _initStarted = true;
+  Future<void> init() {
+    return _initFuture ??= _initInternal();
+  }
+
+  Future<void> _initInternal() async {
     _bindNativeChannel();
 
     try {
@@ -269,6 +271,7 @@ class AppLog extends ChangeNotifier {
     if (root == null) return '';
     final safe = extension.trim();
     if (safe.isEmpty ||
+        safe == '.' ||
         safe.contains('/') ||
         safe.contains('\\') ||
         safe.contains('..')) {
@@ -320,10 +323,14 @@ class AppLog extends ChangeNotifier {
   }
 
   /// Clears the in-memory entries and truncates both log files.
-  Future<void> clear() async {
-    try {
-      await _writeTail;
-    } catch (_) {}
+  Future<void> clear() {
+    final op = _writeTail.then((_) => _clearInternal());
+    _writeTail = op;
+    return op;
+  }
+
+  Future<void> _clearInternal() async {
+    _pendingLines.clear();
     _entries.clear();
     _dropped = 0;
     try {

@@ -6,10 +6,13 @@ import 'package:flutter/material.dart';
 import '../backend.dart';
 import '../models.dart';
 import '../play.dart';
-import '../routes/card_zoom_route.dart';
+import '../routes/page_transitions.dart';
 import '../services/app_log.dart';
+import '../services/downloads_manager.dart';
 import '../services/extension_settings.dart';
+import '../services/library_stats.dart';
 import '../services/library_store.dart';
+import '../services/local_library_service.dart';
 import '../services/player_controller.dart';
 import '../widgets/common.dart';
 import '../widgets/cover_art.dart';
@@ -18,16 +21,10 @@ import '../widgets/glow_button.dart';
 import '../widgets/playing_bars.dart';
 import '../widgets/shimmer.dart';
 import '../widgets/track_menu.dart';
-import 'artist_screen.dart';
-import 'collection_screen.dart';
-import 'new_releases_screen.dart';
+import 'library_tools_screens.dart';
 
-/// YouTube Music-style Home screen powered by YT Music's Home algorithm:
-/// 1. Song mixes (4-row horizontally scrollable list with "Play all")
-/// 2. Albums for you (horizontal carousel of Albums / EPs / Singles)
-/// 3. New releases (horizontal carousel with chevron to browse all releases)
-///
-/// Video songs are strictly filtered out on both shelves and playlists.
+/// Home screen showing a 6-row horizontally swipeable Song mixes shelf above a
+/// compact Listening stats card, with elastic bouncing scroll and pull-to-refresh.
 class HomeScreen extends StatefulWidget {
   final BackendClient backend;
 
@@ -38,11 +35,7 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> with CollapsingHeaderScroll {
-  static const List<String> _sectionOrder = [
-    'song mixes',
-    'albums for you',
-    'new releases',
-  ];
+  static const int _rowsPerPage = 6;
 
   bool _loading = false;
   String? _error;
@@ -52,17 +45,17 @@ class _HomeScreenState extends State<HomeScreen> with CollapsingHeaderScroll {
   int _refreshRound = 0;
   int _lastTasteResetCount = 0;
   String _region = ExtensionSettings.instance.region;
+  bool _hadLoadedExtensions = false;
   final List<String> _seenTrackIds = [];
-  final List<String> _seenAlbumIds = [];
-
-  bool _onScroll(ScrollNotification notification) =>
-      onHeaderScroll(notification);
 
   @override
   void initState() {
     super.initState();
     _region = ExtensionSettings.instance.region;
     _lastTasteResetCount = LibraryStore.instance.tasteResetCount;
+    _hadLoadedExtensions =
+        widget.backend.extensions.any((e) => e.enabled && e.loaded);
+    widget.backend.revision.addListener(_onExtensionsChanged);
     ExtensionSettings.instance.addListener(_onSettingsChanged);
     LibraryStore.instance.addListener(_onLibraryChanged);
     unawaited(_bootHome());
@@ -70,9 +63,21 @@ class _HomeScreenState extends State<HomeScreen> with CollapsingHeaderScroll {
 
   @override
   void dispose() {
+    widget.backend.revision.removeListener(_onExtensionsChanged);
     ExtensionSettings.instance.removeListener(_onSettingsChanged);
     LibraryStore.instance.removeListener(_onLibraryChanged);
     super.dispose();
+  }
+
+  void _onExtensionsChanged() {
+    final hasLoaded =
+        widget.backend.extensions.any((e) => e.enabled && e.loaded);
+    if (hasLoaded && !_hadLoadedExtensions) {
+      _hadLoadedExtensions = true;
+      unawaited(_loadFeed(forceRefresh: true));
+      return;
+    }
+    _hadLoadedExtensions = hasLoaded;
   }
 
   void _onLibraryChanged() {
@@ -91,7 +96,8 @@ class _HomeScreenState extends State<HomeScreen> with CollapsingHeaderScroll {
 
   Future<void> _bootHome() async {
     final cached = await LibraryStore.instance.loadHomeCache();
-    if (mounted && cached != null && cached.shelves.isNotEmpty) {
+    if (!mounted || _feedToken != 0) return;
+    if (cached != null && cached.shelves.isNotEmpty && _shelves.isEmpty) {
       final filtered = _normalizeShelves(cached.shelves);
       if (filtered.isNotEmpty) {
         _rememberShownShelves(filtered);
@@ -101,59 +107,40 @@ class _HomeScreenState extends State<HomeScreen> with CollapsingHeaderScroll {
     await _loadFeed(forceRefresh: false);
   }
 
-  /// Keep only Song mixes, Albums for you, and New releases in exact order,
-  /// and exclude any video items or stray playlists outside New releases.
+  /// Keep only the Song mixes track shelf (excluding videos and disliked tracks).
   List<HomeShelf> _normalizeShelves(Iterable<HomeShelf> source) {
     final out = <HomeShelf>[];
     for (final s in source) {
       final key = s.title.trim().toLowerCase();
-      if (!_sectionOrder.contains(key)) continue;
-      final isSongMixes = key == 'song mixes';
-      final isNewReleases = key == 'new releases';
+      if (key != 'song mixes') continue;
       final items = s.items.where((item) {
         final t = item.itemType.toLowerCase();
         if (t.contains('video')) return false;
-        if (isSongMixes) {
-          return t == 'track' && !LibraryStore.instance.isDisliked(item.id);
-        }
-        if (isNewReleases) {
-          return t == 'album' ||
-              (t == 'playlist' &&
-                  item.name.toLowerCase().contains('new release mix'));
-        }
-        return t == 'album';
+        return t == 'track' && !LibraryStore.instance.isDisliked(item.id);
       }).toList(growable: false);
       if (items.isEmpty) continue;
       out.add(
         HomeShelf(
           title: s.title,
-          layout: isSongMixes ? 'list' : 'carousel',
-          action: isSongMixes ? 'play_all' : (isNewReleases ? 'more' : ''),
+          layout: 'list',
+          action: 'play_all',
           moreBrowseId: s.moreBrowseId,
           moreParams: s.moreParams,
           items: items,
         ),
       );
     }
-    out.sort(
-      (a, b) => _sectionOrder
-          .indexOf(a.title.trim().toLowerCase())
-          .compareTo(_sectionOrder.indexOf(b.title.trim().toLowerCase())),
-    );
     return out;
   }
 
   void _rememberShownShelves(List<HomeShelf> shelves) {
     for (final shelf in shelves) {
-      final isSongMixes = shelf.title.trim().toLowerCase() == 'song mixes';
       for (final item in shelf.items) {
         if (item.id.isEmpty) continue;
-        final target = isSongMixes ? _seenTrackIds : _seenAlbumIds;
-        final cap = isSongMixes ? 144 : 84;
-        target.remove(item.id);
-        target.add(item.id);
-        if (target.length > cap) {
-          target.removeRange(0, target.length - cap);
+        _seenTrackIds.remove(item.id);
+        _seenTrackIds.add(item.id);
+        if (_seenTrackIds.length > 144) {
+          _seenTrackIds.removeRange(0, _seenTrackIds.length - 144);
         }
       }
     }
@@ -167,11 +154,25 @@ class _HomeScreenState extends State<HomeScreen> with CollapsingHeaderScroll {
     });
 
     try {
+      if (!widget.backend.extensions.any((e) => e.enabled && e.loaded)) {
+        if (forceRefresh) {
+          await widget.backend.syncDefaultRegistry();
+          await ExtensionSettings.instance.load(widget.backend);
+        }
+        if (!widget.backend.extensions.any((e) => e.enabled && e.loaded)) {
+          if (!mounted || token != _feedToken) return;
+          setState(() {
+            _loading = false;
+            _error =
+                'No extensions installed yet. Connect to the internet and pull down to install them, or open Settings → Extensions.';
+          });
+          return;
+        }
+      }
       final profile = LibraryStore.instance.tasteProfile();
       if (forceRefresh) {
         _refreshRound++;
         profile['excludeTrackIds'] = List<String>.from(_seenTrackIds);
-        profile['excludeAlbumIds'] = List<String>.from(_seenAlbumIds);
         profile['refreshRound'] = _refreshRound;
       }
       final rawHome = await widget.backend.callProvider(
@@ -214,117 +215,119 @@ class _HomeScreenState extends State<HomeScreen> with CollapsingHeaderScroll {
     }
   }
 
-  void _openItem(SearchResult item) {
-    if (item.itemType == 'album' || item.itemType == 'playlist') {
-      pushCardPage<void>(
-        context,
-        (_) => CollectionScreen(
-          backend: widget.backend,
-          kind: item.itemType,
-          id: item.id,
-          title: item.name,
-          source: item.source,
-        ),
-      );
-      return;
-    }
-    if (item.itemType == 'artist') {
-      Navigator.of(context).push(
-        MaterialPageRoute(
-          builder: (_) => ArtistScreen(
-            backend: widget.backend,
-            id: item.id,
-            title: item.name,
-            source: item.source,
-          ),
-        ),
-      );
-      return;
-    }
-    playTrack(context, item.toTrack(), contextLabel: item.name);
-  }
-
-  void _openNewReleases(HomeShelf shelf) {
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => NewReleasesScreen(
-          backend: widget.backend,
-          title: shelf.title,
-          browseId: shelf.moreBrowseId.isNotEmpty
-              ? shelf.moreBrowseId
-              : 'FEmusic_new_releases_albums',
-          params: shelf.moreParams.isNotEmpty
-              ? shelf.moreParams
-              : 'ggMEgALSAg%3D%3D',
-        ),
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
       listenable: Listenable.merge([
         PlayerController.instance,
         LibraryStore.instance,
+        DownloadsManager.instance,
+        LocalLibraryService.instance,
       ]),
       builder: (context, _) {
         final player = PlayerController.instance;
+        final store = LibraryStore.instance;
         final playingId = player.current?.id;
         final isPlaying = player.playing;
         final visibleShelves = _normalizeShelves(_shelves);
+        final songMixes =
+            visibleShelves.isEmpty ? null : visibleShelves.first;
+        final downloaded = DownloadsManager.instance.entries
+            .where((entry) => entry.isCompleted)
+            .map((entry) => entry.track)
+            .toList(growable: false);
+        final stats = LibraryStats.compute(
+          libraryTracks: store.libraryTracks,
+          liked: store.liked,
+          recent: store.recent,
+          playStats: store.playStats,
+          downloaded: downloaded,
+          local: LocalLibraryService.instance.tracks,
+          playlistCount: store.playlists.length,
+          smartPlaylistCount: store.smartPlaylists.length,
+        );
 
         final mediaPadding = MediaQuery.viewPaddingOf(context);
         final bottomClearance =
             math.max(mediaPadding.top + 56.0, mediaPadding.bottom + 56.0) +
                 74 +
-                24;
+                16;
 
         return NotificationListener<ScrollNotification>(
-          onNotification: _onScroll,
+          onNotification: onHeaderScroll,
           child: Stack(
             children: [
               Positioned.fill(
                 child: ExpressiveRefreshIndicator(
                   edgeOffset: mediaPadding.top + 120,
                   onRefresh: () => _loadFeed(forceRefresh: true),
-                  child: ListView(
-                    physics: const AlwaysScrollableScrollPhysics(
-                      parent: BouncingScrollPhysics(),
-                    ),
-                    padding: EdgeInsets.fromLTRB(
-                      0,
-                      mediaPadding.top + 128,
-                      0,
-                      bottomClearance,
-                    ),
-                    children: [
-                      if (_loading && visibleShelves.isEmpty)
-                        _buildHomeSkeleton(context)
-                      else if (visibleShelves.isEmpty && _error != null)
-                        Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 20),
-                          child: EmptyState(
-                            icon: Icons.music_note_rounded,
-                            title: 'Could not load home',
-                            subtitle: _error!,
-                            action: FilledButton.tonal(
-                              onPressed: () => _loadFeed(forceRefresh: true),
-                              child: const Text('Retry'),
-                            ),
+                  child: LayoutBuilder(
+                    builder: (context, constraints) => SingleChildScrollView(
+                      // Keep elastic bouncing scroll (upward bounce + collapsing
+                      // header) while downward overscroll drives pull-to-refresh.
+                      physics: const AlwaysScrollableScrollPhysics(
+                        parent: BouncingScrollPhysics(),
+                      ),
+                      child: SizedBox(
+                        width: constraints.maxWidth,
+                        height: constraints.maxHeight,
+                        child: Padding(
+                          padding: EdgeInsets.fromLTRB(
+                            0,
+                            mediaPadding.top + 124,
+                            0,
+                            bottomClearance,
                           ),
-                        )
-                      else
-                        for (var i = 0; i < visibleShelves.length; i++) ...[
-                          if (i > 0) const SizedBox(height: 28),
-                          _buildShelf(
-                            context,
-                            visibleShelves[i],
-                            playingId: playingId,
-                            isPlaying: isPlaying,
+                          child: Column(
+                            children: [
+                              Expanded(
+                                child: _loading && songMixes == null
+                                    ? _buildHomeSkeleton(context)
+                                    : songMixes == null && _error != null
+                                        ? Center(
+                                            child: Padding(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                horizontal: 20,
+                                              ),
+                                              child: EmptyState(
+                                                icon: Icons.music_note_rounded,
+                                                title: 'Could not load home',
+                                                subtitle: _error!,
+                                                action: FilledButton.tonal(
+                                                  onPressed: () => _loadFeed(
+                                                    forceRefresh: true,
+                                                  ),
+                                                  child: const Text('Retry'),
+                                                ),
+                                              ),
+                                            ),
+                                          )
+                                        : songMixes == null
+                                            ? const SizedBox.shrink()
+                                            : _buildSongMixesShelf(
+                                                context,
+                                                songMixes,
+                                                playingId: playingId,
+                                                isPlaying: isPlaying,
+                                              ),
+                              ),
+                              const SizedBox(height: 12),
+                              _ListeningStatsCard(
+                                stats: stats,
+                                compact: constraints.maxHeight < 680,
+                                onTap: () => Navigator.of(context).push(
+                                  SteadyPageRoute<void>(
+                                    builder: (_) =>
+                                        const ListeningStatsScreen(),
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
-                        ],
-                    ],
+                        ),
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -341,95 +344,65 @@ class _HomeScreenState extends State<HomeScreen> with CollapsingHeaderScroll {
     );
   }
 
-  Widget _buildShelf(
+  Widget _buildSongMixesShelf(
     BuildContext context,
     HomeShelf shelf, {
     required String? playingId,
     required bool isPlaying,
   }) {
-    final isSongMixes = shelf.title.trim().toLowerCase() == 'song mixes';
-    final isNewReleases = shelf.title.trim().toLowerCase() == 'new releases';
-
-    final Widget? action;
-    if (isSongMixes) {
-      final tracks = shelf.items.map((e) => e.toTrack()).toList();
-      action = _PlayAllButton(
-        onPressed: tracks.isEmpty
-            ? null
-            : () => playTrack(
-                  context,
-                  tracks.first,
-                  queue: tracks,
-                  index: 0,
-                  contextLabel: shelf.title,
-                ),
-      );
-    } else if (isNewReleases) {
-      action = GlowIconButton(
-        tooltip: 'See all new releases',
-        size: 38,
-        glowSize: 56,
-        icon: const Icon(Icons.chevron_right_rounded, size: 28),
-        onPressed: () => _openNewReleases(shelf),
-      );
-    } else {
-      action = null;
-    }
-
+    final tracks = shelf.items.map((e) => e.toTrack()).toList();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Padding(
-          padding: EdgeInsets.fromLTRB(
-            20,
-            0,
-            isSongMixes ? 8 : (isNewReleases ? 15 : 20),
-            12,
-          ),
+          padding: const EdgeInsets.fromLTRB(20, 0, 8, 10),
           child: Row(
             children: [
               Expanded(
-                child: GestureDetector(
-                  onTap: isNewReleases ? () => _openNewReleases(shelf) : null,
-                  behavior: HitTestBehavior.opaque,
-                  child: Text(
-                    shelf.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: -0.3,
-                          fontSize: 22,
-                        ),
-                  ),
+                child: Text(
+                  shelf.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: -0.3,
+                        fontSize: 22,
+                      ),
                 ),
               ),
-              if (action != null) action,
+              _PlayAllButton(
+                onPressed: tracks.isEmpty
+                    ? null
+                    : () => playTrack(
+                          context,
+                          tracks.first,
+                          queue: tracks,
+                          index: 0,
+                          contextLabel: shelf.title,
+                        ),
+              ),
             ],
           ),
         ),
-        AnimatedSwitcher(
-          duration: const Duration(milliseconds: 240),
-          layoutBuilder: (currentChild, previousChildren) => Stack(
-            alignment: Alignment.topLeft,
-            clipBehavior: Clip.none,
-            children: [
-              ...previousChildren,
-              if (currentChild != null) currentChild,
-            ],
+        Expanded(
+          child: AnimatedSwitcher(
+            duration: const Duration(milliseconds: 240),
+            layoutBuilder: (currentChild, previousChildren) => Stack(
+              alignment: Alignment.topLeft,
+              clipBehavior: Clip.none,
+              children: [
+                ...previousChildren,
+                if (currentChild != null) currentChild,
+              ],
+            ),
+            child: _SongMixesPager(
+              key: ValueKey('shelf-sm-$_feedGen'),
+              items: shelf.items,
+              rowsPerPage: _rowsPerPage,
+              playingId: playingId,
+              isPlaying: isPlaying,
+            ),
           ),
-          child: isSongMixes
-              ? _SongMixesPager(
-                  key: ValueKey('shelf-sm-$_feedGen'),
-                  items: shelf.items,
-                  playingId: playingId,
-                  isPlaying: isPlaying,
-                )
-              : _ReleaseCarousel(
-                  key: ValueKey('shelf-rel-${shelf.title}-$_feedGen'),
-                  items: shelf.items,
-                  onOpen: _openItem,
-                ),
         ),
       ],
     );
@@ -458,35 +431,46 @@ class _HomeScreenState extends State<HomeScreen> with CollapsingHeaderScroll {
                 block(72, 30, r: 999),
               ],
             ),
-            const SizedBox(height: 14),
-            for (var i = 0; i < 4; i++) ...[
-              if (i > 0) const SizedBox(height: 12),
-              Row(
-                children: [
-                  block(56, 56, r: 8),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        block(double.infinity, 14),
-                        const SizedBox(height: 6),
-                        block(160, 11),
+            const SizedBox(height: 12),
+            Expanded(
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  const gap = 4.0;
+                  final rowH = math.max(
+                    40.0,
+                    (constraints.maxHeight - gap * (_rowsPerPage - 1)) /
+                        _rowsPerPage,
+                  );
+                  final artSize = (rowH - 12).clamp(32.0, 54.0);
+                  return Column(
+                    children: [
+                      for (var i = 0; i < _rowsPerPage; i++) ...[
+                        if (i > 0) const SizedBox(height: gap),
+                        SizedBox(
+                          height: rowH,
+                          child: Row(
+                            children: [
+                              block(artSize, artSize, r: 8),
+                              const SizedBox(width: 14),
+                              Expanded(
+                                child: Column(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    block(double.infinity, 14),
+                                    const SizedBox(height: 6),
+                                    block(160, 11),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
                       ],
-                    ),
-                  ),
-                ],
+                    ],
+                  );
+                },
               ),
-            ],
-            const SizedBox(height: 28),
-            block(160, 22),
-            const SizedBox(height: 14),
-            Row(
-              children: [
-                block(160, 160, r: 12),
-                const SizedBox(width: 14),
-                Expanded(child: block(160, 160, r: 12)),
-              ],
             ),
           ],
         ),
@@ -499,6 +483,158 @@ class _HomeScreenState extends State<HomeScreen> with CollapsingHeaderScroll {
     if (hour < 12) return 'Good morning';
     if (hour < 17) return 'Good afternoon';
     return 'Good evening';
+  }
+}
+
+class _ListeningStatsCard extends StatelessWidget {
+  final LibraryStats stats;
+  final bool compact;
+  final VoidCallback onTap;
+
+  const _ListeningStatsCard({
+    required this.stats,
+    required this.compact,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final topArtist =
+        stats.topArtists.isNotEmpty ? stats.topArtists.first.artist : '';
+    final padV = compact ? 10.0 : 12.0;
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 20),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: scheme.surfaceContainer,
+          borderRadius: BorderRadius.circular(20),
+        ),
+        child: Semantics(
+          button: true,
+          child: MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: onTap,
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(16, padV, 12, padV),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          Icons.insights_rounded,
+                          size: 18,
+                          color: scheme.primary,
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          'Listening stats',
+                          style: theme.textTheme.titleSmall?.copyWith(
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: -0.2,
+                          ),
+                        ),
+                        if (topArtist.isNotEmpty) ...[
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              '• $topArtist',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: scheme.onSurfaceVariant,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ] else
+                          const Spacer(),
+                        Icon(
+                          Icons.chevron_right_rounded,
+                          size: 20,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ],
+                    ),
+                    SizedBox(height: compact ? 8 : 10),
+                    Row(
+                      children: [
+                        _StatMetric(
+                          label: 'Plays',
+                          value: '${stats.totalPlays}',
+                          compact: compact,
+                        ),
+                        _StatMetric(
+                          label: 'Time',
+                          value: stats.listeningLabel,
+                          compact: compact,
+                        ),
+                        _StatMetric(
+                          label: 'Tracks',
+                          value: '${stats.uniquePlayed}',
+                          compact: compact,
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _StatMetric extends StatelessWidget {
+  final String label;
+  final String value;
+  final bool compact;
+
+  const _StatMetric({
+    required this.label,
+    required this.value,
+    required this.compact,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Expanded(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.titleMedium?.copyWith(
+              fontWeight: FontWeight.w800,
+              fontSize: compact ? 15 : 16.5,
+              letterSpacing: -0.3,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+          Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: scheme.onSurfaceVariant,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
+    );
   }
 }
 
@@ -521,15 +657,18 @@ class _PlayAllButton extends StatelessWidget {
   }
 }
 
-/// YT Music's 4-row horizontally swipeable Song mixes grid.
+/// 6-row horizontally swipeable Song mixes grid sized dynamically to fit the
+/// static Home viewport above the Listening stats card.
 class _SongMixesPager extends StatelessWidget {
   final List<SearchResult> items;
+  final int rowsPerPage;
   final String? playingId;
   final bool isPlaying;
 
   const _SongMixesPager({
     super.key,
     required this.items,
+    required this.rowsPerPage,
     required this.playingId,
     required this.isPlaying,
   });
@@ -537,49 +676,57 @@ class _SongMixesPager extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final screenW = MediaQuery.sizeOf(context).width;
-    final textScale = MediaQuery.textScalerOf(
-      context,
-    ).scale(1.0).clamp(1.0, 1.5);
-    final rowHeight = math.max(70.0, 26.0 + 46.0 * textScale);
     final colWidth = (screenW - 56).clamp(260.0, 360.0);
-    const rowsPerPage = 4;
     final pageCount = (items.length / rowsPerPage).ceil();
     final tracks = items.map((e) => e.toTrack()).toList(growable: false);
     final scheme = Theme.of(context).colorScheme;
 
-    return SizedBox(
-      height: rowHeight * rowsPerPage + (rowsPerPage - 1) * 4.0,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        physics: const BouncingScrollPhysics(),
-        padding: const EdgeInsets.symmetric(horizontal: 20),
-        scrollCacheExtent: const ScrollCacheExtent.pixels(600),
-        clipBehavior: Clip.none,
-        itemCount: pageCount,
-        separatorBuilder: (_, __) => const SizedBox(width: 12),
-        itemBuilder: (context, pageIdx) {
-          final start = pageIdx * rowsPerPage;
-          final end = (start + rowsPerPage).clamp(0, items.length);
-          return SizedBox(
-            width: colWidth,
-            child: Column(
-              children: [
-                for (var i = start; i < end; i++) ...[
-                  if (i > start) const SizedBox(height: 4),
-                  _SongMixRow(
-                    item: items[i],
-                    track: tracks[i],
-                    rowHeight: rowHeight,
-                    active: playingId == items[i].id,
-                    playing: isPlaying,
-                    scheme: scheme,
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final totalH = constraints.maxHeight;
+        final gap = totalH < 380 ? 2.0 : 4.0;
+        final fittedRowH = (totalH - gap * (rowsPerPage - 1)) / rowsPerPage;
+        final rowHeight = fittedRowH.clamp(38.0, 72.0);
+        final listHeight = rowHeight * rowsPerPage + gap * (rowsPerPage - 1);
+
+        return Align(
+          alignment: Alignment.topLeft,
+          child: SizedBox(
+            height: math.min(totalH, listHeight),
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              physics: const BouncingScrollPhysics(),
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              scrollCacheExtent: const ScrollCacheExtent.pixels(600),
+              clipBehavior: Clip.none,
+              itemCount: pageCount,
+              separatorBuilder: (_, __) => const SizedBox(width: 12),
+              itemBuilder: (context, pageIdx) {
+                final start = pageIdx * rowsPerPage;
+                final end = (start + rowsPerPage).clamp(0, items.length);
+                return SizedBox(
+                  width: colWidth,
+                  child: Column(
+                    children: [
+                      for (var i = start; i < end; i++) ...[
+                        if (i > start) SizedBox(height: gap),
+                        _SongMixRow(
+                          item: items[i],
+                          track: tracks[i],
+                          rowHeight: rowHeight,
+                          active: playingId == items[i].id,
+                          playing: isPlaying,
+                          scheme: scheme,
+                        ),
+                      ],
+                    ],
                   ),
-                ],
-              ],
+                );
+              },
             ),
-          );
-        },
-      ),
+          ),
+        );
+      },
     );
   }
 }
@@ -603,165 +750,99 @@ class _SongMixRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: active ? scheme.surfaceContainerHigh : Colors.transparent,
-      borderRadius: BorderRadius.circular(12),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: () => playTrack(
-          context,
-          track,
-          startRadio: true,
-        ),
-        child: SizedBox(
-          height: rowHeight,
-          child: Padding(
-            padding: const EdgeInsets.only(left: 8, right: 0),
-            child: Row(
-              children: [
-                Stack(
+    final artSize = (rowHeight - 12).clamp(32.0, 54.0);
+    final compact = rowHeight < 56;
+    final titleSize = compact ? 13.5 : 15.0;
+    final subSize = compact ? 12.0 : 13.0;
+    final textGap = compact ? 1.5 : 3.0;
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: active ? scheme.surfaceContainerHigh : Colors.transparent,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Semantics(
+        button: true,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => playTrack(
+              context,
+              track,
+              startRadio: true,
+            ),
+            child: SizedBox(
+              height: rowHeight,
+              child: Padding(
+                padding: const EdgeInsets.only(left: 8, right: 0),
+                child: Row(
                   children: [
-                    CoverArt(url: track.images, size: 54, radius: 8),
-                    if (active)
-                      Positioned(
-                        right: 3,
-                        bottom: 3,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 4,
-                            vertical: 3,
+                    Stack(
+                      children: [
+                        CoverArt(url: track.images, size: artSize, radius: 8),
+                        if (active)
+                          Positioned(
+                            right: 3,
+                            bottom: 3,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 4,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.black.withValues(alpha: 0.62),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: PlayingBars(
+                                playing: playing,
+                                size: 12,
+                                color: Colors.white,
+                              ),
+                            ),
                           ),
-                          decoration: BoxDecoration(
-                            color: Colors.black.withValues(alpha: 0.62),
-                            borderRadius: BorderRadius.circular(6),
+                      ],
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            track.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontWeight:
+                                  active ? FontWeight.w700 : FontWeight.w600,
+                              fontSize: titleSize,
+                              color: active ? scheme.primary : scheme.onSurface,
+                            ),
                           ),
-                          child: PlayingBars(
-                            playing: playing,
-                            size: 12,
-                            color: Colors.white,
+                          SizedBox(height: textGap),
+                          Text(
+                            item.displaySubtitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: subSize,
+                              color: scheme.onSurfaceVariant,
+                            ),
                           ),
-                        ),
+                        ],
                       ),
+                    ),
+                    TrackMenuButton(
+                      track: track,
+                      startRadio: true,
+                    ),
                   ],
                 ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        track.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontWeight:
-                              active ? FontWeight.w700 : FontWeight.w600,
-                          fontSize: 15,
-                          color: active ? scheme.primary : scheme.onSurface,
-                        ),
-                      ),
-                      const SizedBox(height: 3),
-                      Text(
-                        item.displaySubtitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 13,
-                          color: scheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                TrackMenuButton(
-                  track: track,
-                  startRadio: true,
-                ),
-              ],
+              ),
             ),
           ),
         ),
-      ),
-    );
-  }
-}
-
-/// Horizontal carousel for "Albums for you" and "New releases".
-class _ReleaseCarousel extends StatelessWidget {
-  final List<SearchResult> items;
-  final ValueChanged<SearchResult> onOpen;
-
-  const _ReleaseCarousel({
-    super.key,
-    required this.items,
-    required this.onOpen,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    const cardSize = 162.0;
-    final textScale = MediaQuery.textScalerOf(
-      context,
-    ).scale(1.0).clamp(1.0, 1.5);
-
-    return SizedBox(
-      height: cardSize + 12 + (46 * textScale),
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        physics: const BouncingScrollPhysics(),
-        padding: const EdgeInsets.symmetric(horizontal: 20),
-        scrollCacheExtent: const ScrollCacheExtent.pixels(600),
-        clipBehavior: Clip.none,
-        itemCount: items.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 14),
-        itemBuilder: (context, index) {
-          final item = items[index];
-          final card = SizedBox(
-            width: cardSize,
-            child: InkWell(
-              borderRadius: BorderRadius.circular(12),
-              onTap: () => onOpen(item),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  CoverArt(
-                    url: item.coverUrl,
-                    size: cardSize,
-                    radius: 12,
-                    fallback: item.icon,
-                  ),
-                  const SizedBox(height: 9),
-                  Text(
-                    item.name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      fontWeight: FontWeight.w700,
-                      fontSize: 14.5,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    item.displaySubtitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: scheme.onSurfaceVariant,
-                      fontSize: 13,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          );
-          if (item.itemType == 'album' || item.itemType == 'playlist') {
-            return CardZoomSource(radius: 12, child: card);
-          }
-          return card;
-        },
       ),
     );
   }

@@ -37,6 +37,7 @@ class ProfileAvatar extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, constraints) {
         final diameter = constraints.biggest.shortestSide.clamp(0.0, size);
+        if (diameter <= 0) return const SizedBox.shrink();
         return Align(
           widthFactor: 1,
           heightFactor: 1,
@@ -68,8 +69,9 @@ class ProfileAvatar extends StatelessWidget {
               ),
       ),
     );
-    final decodeWidth = (diameter * MediaQuery.devicePixelRatioOf(context))
+    final rawDecode = (diameter * MediaQuery.devicePixelRatioOf(context))
         .ceil();
+    final decodeWidth = rawDecode > 0 ? rawDecode : null;
 
     return ExcludeSemantics(
       child: ClipOval(
@@ -168,16 +170,16 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       fontWeight: FontWeight.w700,
                     ),
                   ),
-                  const SizedBox(height: 4),
-                  Text(
-                    profile.isConfigured
-                        ? 'Stored locally on this device'
-                        : 'Add your name and a profile photo',
-                    textAlign: TextAlign.center,
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      color: scheme.onSurfaceVariant,
+                  if (!profile.isConfigured) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      'Add your name and a profile photo',
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
                     ),
-                  ),
+                  ],
                   const SizedBox(height: 16),
                   FilledButton.tonalIcon(
                     onPressed: _openEdit,
@@ -330,19 +332,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       ),
                     ],
                   ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 16),
-            ConnectedSettingsGroup(
-              children: [
-                ConnectedSettingsTile(
-                  icon: Icons.badge_outlined,
-                  title: 'Name & photo',
-                  subtitle: profile.hasName
-                      ? profile.name
-                      : 'Choose how your profile appears in ns3',
-                  onTap: _openEdit,
                 ),
               ],
             ),

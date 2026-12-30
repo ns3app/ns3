@@ -11,6 +11,7 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -186,9 +187,25 @@ fn is_localhost(url: &reqwest::Url) -> bool {
 
 fn build_http_client() -> Result<reqwest::blocking::Client> {
     let tls = env::tls_client_config()?;
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= FETCH_REDIRECT_LIMIT {
+            return attempt.error("too many redirects");
+        }
+        let next = attempt.url();
+        if !next.username().is_empty() || next.password().is_some() {
+            return attempt.error("redirect with embedded credentials refused");
+        }
+        let scheme = next.scheme().to_string();
+        let localhost = is_localhost(next);
+        match scheme.as_str() {
+            "https" => attempt.follow(),
+            "http" if localhost => attempt.follow(),
+            other => attempt.error(format!("redirect to unsupported URL scheme `{other}`")),
+        }
+    });
     let client = reqwest::blocking::Client::builder()
         .timeout(FETCH_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::limited(FETCH_REDIRECT_LIMIT))
+        .redirect(redirect_policy)
         .user_agent(concat!("ns3/", env!("CARGO_PKG_VERSION")))
         .tls_backend_preconfigured(tls)
         .build()?;
@@ -265,13 +282,22 @@ pub fn fetch_and_cache_registry(url: &str, extensions_dir: &Path) -> Result<Regi
     Ok(cache)
 }
 
+static REGISTRY_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 pub fn cache_registry(extensions_dir: &Path, cache: &RegistryCache) -> Result<PathBuf> {
     fs::create_dir_all(extensions_dir)?;
     let path = extensions_dir.join(REGISTRY_CACHE_FILE);
     let text = serde_json::to_string_pretty(cache)?;
-    let temp = extensions_dir.join(format!(".registry.{}.tmp", std::process::id()));
-    fs::write(&temp, text)?;
-    fs::rename(&temp, &path)?;
+    let counter = REGISTRY_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = extensions_dir.join(format!(".registry.{}.{counter}.tmp", std::process::id()));
+    if let Err(err) = fs::write(&temp, text) {
+        let _ = fs::remove_file(&temp);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&temp, &path) {
+        let _ = fs::remove_file(&temp);
+        return Err(err.into());
+    }
     Ok(path)
 }
 

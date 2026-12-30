@@ -24,12 +24,14 @@ class DuplicateGroup {
 String normalizeIsrc(String value) =>
     value.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]'), '');
 
+final RegExp _dedupAlphaNumRe = RegExp(r'[\p{L}\p{N}]', unicode: true);
+
 String normalizeDedupText(String value) {
   final buffer = StringBuffer();
   var lastSpace = true;
   for (final rune in value.toLowerCase().trim().runes) {
     final char = String.fromCharCode(rune);
-    final isAlphaNum = RegExp(r'[a-z0-9]').hasMatch(char);
+    final isAlphaNum = _dedupAlphaNumRe.hasMatch(char);
     if (isAlphaNum) {
       buffer.write(char);
       lastSpace = false;

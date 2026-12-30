@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
@@ -7,11 +8,11 @@ import '../models.dart';
 import '../play.dart';
 import '../services/library_store.dart';
 import '../services/player_controller.dart';
+import '../services/provider_guard.dart';
 import '../widgets/common.dart';
 import '../widgets/cover_art.dart';
 import '../widgets/download_actions.dart';
 import '../widgets/expressive_refresh.dart';
-import '../widgets/glow_button.dart';
 import '../widgets/playing_bars.dart';
 import '../widgets/shimmer.dart';
 import '../widgets/track_menu.dart';
@@ -23,6 +24,11 @@ class CollectionScreen extends StatefulWidget {
   final String id;
   final String title;
   final String? source;
+  final String initialCoverUrl;
+  final String initialArtist;
+  final String initialAlbumType;
+  final String? heroTag;
+  final double heroCardRadius;
 
   const CollectionScreen({
     super.key,
@@ -31,17 +37,23 @@ class CollectionScreen extends StatefulWidget {
     required this.id,
     required this.title,
     this.source,
+    this.initialCoverUrl = '',
+    this.initialArtist = '',
+    this.initialAlbumType = '',
+    this.heroTag,
+    this.heroCardRadius = 12,
   });
 
   @override
   State<CollectionScreen> createState() => _CollectionScreenState();
 }
 
-class _CollectionScreenState extends State<CollectionScreen>
-    with CollapsingHeaderScroll {
+class _CollectionScreenState extends State<CollectionScreen> {
+  final ValueNotifier<double> _barProgress = ValueNotifier(0);
   Collection? _collection;
   String? _error;
   bool _loading = true;
+  int _loadSeq = 0;
 
   @override
   void initState() {
@@ -49,7 +61,23 @@ class _CollectionScreenState extends State<CollectionScreen>
     _load();
   }
 
+  @override
+  void dispose() {
+    _barProgress.dispose();
+    super.dispose();
+  }
+
+  bool _onScroll(ScrollNotification notification) {
+    if (notification.metrics.axis != Axis.vertical) return false;
+    final next = ((notification.metrics.pixels - 160.0) / 72.0).clamp(0.0, 1.0);
+    if ((next - _barProgress.value).abs() > 0.004) {
+      _barProgress.value = next;
+    }
+    return false;
+  }
+
   Future<void> _load({bool showSkeleton = true}) async {
+    final seq = ++_loadSeq;
     if (mounted && showSkeleton && !_loading) {
       setState(() {
         _loading = true;
@@ -67,13 +95,13 @@ class _CollectionScreenState extends State<CollectionScreen>
       final collection = Collection.fromJson(
         Map<String, dynamic>.from(raw as Map),
       );
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _collection = collection;
         _loading = false;
       });
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _error = '$error';
         _loading = false;
@@ -85,6 +113,16 @@ class _CollectionScreenState extends State<CollectionScreen>
   Widget build(BuildContext context) {
     final collection = _collection;
     final topPad = MediaQuery.viewPaddingOf(context).top;
+    final coverUrl = (collection != null && collection.coverUrl.isNotEmpty)
+        ? collection.coverUrl
+        : widget.initialCoverUrl;
+    final title = (collection != null && collection.name.isNotEmpty)
+        ? collection.name
+        : widget.title;
+    final ctxLabel =
+        '${widget.kind == 'playlist' ? 'Playlist' : 'Album'} • $title';
+    final tracks = collection?.tracks ?? const <Track>[];
+
     final headerActions = <Widget>[
       if (collection != null)
         ListenableBuilder(
@@ -93,12 +131,12 @@ class _CollectionScreenState extends State<CollectionScreen>
             final saved = LibraryStore.instance.isCollectionSaved(
               collection.id,
             );
-            return GlowIconButton(
+            return _FloatingBarButton(
               tooltip: saved ? 'Remove from library' : 'Save to library',
-              icon: Icon(
-                saved ? Icons.bookmark_rounded : Icons.bookmark_border_rounded,
-                color: saved ? Theme.of(context).colorScheme.primary : null,
-              ),
+              icon: saved
+                  ? Icons.bookmark_rounded
+                  : Icons.bookmark_border_rounded,
+              iconColor: saved ? Theme.of(context).colorScheme.primary : null,
               onPressed: () async {
                 await LibraryStore.instance.toggleSavedCollection(
                   SavedCollection(
@@ -129,26 +167,26 @@ class _CollectionScreenState extends State<CollectionScreen>
           },
         ),
       if (collection != null &&
-          collection.tracks.any(
-            (track) => !track.id.startsWith('local:'),
-          ))
-        GlowIconButton(
+          tracks.any((track) =>
+              !track.id.startsWith('local:') &&
+              !isOnlineOnlySource(track.source)))
+        _FloatingBarButton(
           tooltip: 'Download all',
-          icon: const Icon(Icons.download_rounded),
+          icon: Icons.download_rounded,
           onPressed: () => downloadTracksFromUi(
             context,
-            collection.tracks,
+            tracks,
             label: collection.name,
           ),
         ),
-      if (collection != null && collection.tracks.isNotEmpty)
-        GlowIconButton(
+      if (collection != null && tracks.isNotEmpty)
+        _FloatingBarButton(
           tooltip: 'Copy as local playlist',
-          icon: const Icon(Icons.playlist_add_rounded),
+          icon: Icons.playlist_add_rounded,
           onPressed: () async {
             final pl = await showCreatePlaylistDialog(
               context,
-              initialTracks: collection.tracks,
+              initialTracks: tracks,
               suggestedName: collection.name,
             );
             if (pl != null && context.mounted) {
@@ -164,43 +202,91 @@ class _CollectionScreenState extends State<CollectionScreen>
         ),
     ];
 
-    final bodyContent = _loading
-        ? Padding(
-            padding: EdgeInsets.only(top: topPad + 120),
-            child: const TrackListSkeleton(count: 10),
-          )
-        : _error != null
-            ? Padding(
-                padding: EdgeInsets.only(top: topPad + 120),
-                child: ErrorState(message: _error!, onRetry: _load),
-              )
-            : collection == null
-                ? const SizedBox.shrink()
-                : _collectionBody(collection, topPad);
+    final showErrorOnly = !_loading && _error != null && collection == null;
+    final showTracks = !_loading && _error == null && collection != null;
+    final itemCount = showTracks ? tracks.length + 1 : 2;
 
     return Scaffold(
       body: NotificationListener<ScrollNotification>(
-        onNotification: onHeaderScroll,
+        onNotification: _onScroll,
         child: Stack(
           children: [
-            Positioned.fill(child: bodyContent),
+            if (coverUrl.isNotEmpty)
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                height: topPad + 440,
+                child: ClipRect(
+                  child: RepaintBoundary(
+                    child: ArtworkBackdrop(url: coverUrl, blur: 52),
+                  ),
+                ),
+              ),
+            Positioned.fill(
+              child: showErrorOnly
+                  ? Padding(
+                      padding: EdgeInsets.only(top: topPad + 72),
+                      child: ErrorState(message: _error!, onRetry: _load),
+                    )
+                  : ExpressiveRefreshIndicator(
+                      edgeOffset: topPad + 56,
+                      onRefresh: () => _load(showSkeleton: false),
+                      child: ListView.builder(
+                        physics: const AlwaysScrollableScrollPhysics(
+                          parent: BouncingScrollPhysics(),
+                        ),
+                        padding: EdgeInsets.fromLTRB(
+                          0,
+                          topPad + 64,
+                          0,
+                          MediaQuery.paddingOf(context).bottom + 32,
+                        ),
+                        itemCount: itemCount,
+                        itemBuilder: (context, index) {
+                          if (index == 0) {
+                            return _buildHeader(
+                              collection: collection,
+                              title: title,
+                              coverUrl: coverUrl,
+                              ctxLabel: ctxLabel,
+                            );
+                          }
+                          if (_loading) {
+                            return const TrackListSkeleton(
+                              count: 6,
+                              shrinkWrap: true,
+                            );
+                          }
+                          if (_error != null) {
+                            return ErrorState(
+                              message: _error!,
+                              onRetry: _load,
+                            );
+                          }
+                          if (!showTracks || tracks.isEmpty) {
+                            return const SizedBox.shrink();
+                          }
+                          final track = tracks[index - 1];
+                          return _TrackRow(
+                            index: index,
+                            track: track,
+                            queue: tracks,
+                            contextLabel: ctxLabel,
+                          );
+                        },
+                      ),
+                    ),
+            ),
             Positioned(
               top: 0,
               left: 0,
               right: 0,
-              child: BigHeader(
-                title: widget.kind == 'playlist' ? 'Playlist' : 'Album',
-                progress: headerProgress,
-                leading: const BigHeaderBackButton(),
-                trailing: headerActions.isEmpty
-                    ? null
-                    : Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: headerActions,
-                      ),
-                collapsedTrailingReserve: headerActions.isEmpty
-                    ? 0.0
-                    : headerActions.length * 44.0 + 8.0,
+              child: _CompactCollectionBar(
+                topPad: topPad,
+                title: title,
+                progress: _barProgress,
+                actions: headerActions,
               ),
             ),
           ],
@@ -209,56 +295,24 @@ class _CollectionScreenState extends State<CollectionScreen>
     );
   }
 
-  Widget _collectionBody(Collection collection, double topPad) {
-    final ctxLabel =
-        '${widget.kind == 'playlist' ? 'Playlist' : 'Album'} • ${collection.name}';
-    return Stack(
-      children: [
-        Positioned(
-          top: 0,
-          left: 0,
-          right: 0,
-          height: topPad + 460,
-          child: ClipRect(
-            child: RepaintBoundary(
-              child: ArtworkBackdrop(url: collection.coverUrl, blur: 52),
-            ),
-          ),
-        ),
-        ExpressiveRefreshIndicator(
-          edgeOffset: topPad + 120,
-          onRefresh: () => _load(showSkeleton: false),
-          child: ListView.builder(
-            physics: const AlwaysScrollableScrollPhysics(
-              parent: BouncingScrollPhysics(),
-            ),
-            padding: EdgeInsets.fromLTRB(
-              0,
-              topPad + 128,
-              0,
-              MediaQuery.paddingOf(context).bottom + 32,
-            ),
-            itemCount: collection.tracks.length + 1,
-            itemBuilder: (context, index) {
-              if (index == 0) return _header(collection, ctxLabel);
-              final track = collection.tracks[index - 1];
-              return _TrackRow(
-                index: index,
-                track: track,
-                queue: collection.tracks,
-                contextLabel: ctxLabel,
-              );
-            },
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _header(Collection collection, String ctxLabel) {
+  /// Persistent header kept in the exact same tree slot across loading and
+  /// loaded states so [HeroCoverArt] never unmounts mid-flight.
+  Widget _buildHeader({
+    required Collection? collection,
+    required String title,
+    required String coverUrl,
+    required String ctxLabel,
+  }) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final tracks = collection.tracks;
+    final artists = (collection != null && collection.artists.isNotEmpty)
+        ? collection.artists
+        : widget.initialArtist;
+    final albumType =
+        collection != null ? collection.albumType : widget.initialAlbumType;
+    final tracks = collection?.tracks ?? const <Track>[];
+    final loaded = collection != null && !_loading;
+
     return Padding(
       padding: const EdgeInsets.only(top: 8),
       child: Column(
@@ -267,16 +321,22 @@ class _CollectionScreenState extends State<CollectionScreen>
             padding: const EdgeInsets.symmetric(horizontal: 24),
             child: Column(
               children: [
-                CoverArt(
-                  url: collection.coverUrl,
-                  size: 184,
+                HeroCoverArt(
+                  heroTag: widget.heroTag,
+                  heroCardRadius: widget.heroCardRadius,
+                  heroHeaderRadius: 28,
+                  isHeader: true,
+                  url: coverUrl,
+                  size: 196,
                   radius: 28,
                   elevated: true,
-                  fallback: Icons.album_rounded,
+                  fallback: widget.kind == 'playlist'
+                      ? Icons.queue_music_rounded
+                      : Icons.album_rounded,
                 ),
                 const SizedBox(height: 20),
                 Text(
-                  collection.name,
+                  title,
                   textAlign: TextAlign.center,
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
@@ -285,10 +345,10 @@ class _CollectionScreenState extends State<CollectionScreen>
                     letterSpacing: -0.3,
                   ),
                 ),
-                if (collection.artists.isNotEmpty) ...[
+                if (artists.isNotEmpty) ...[
                   const SizedBox(height: 6),
                   Text(
-                    collection.artists,
+                    artists,
                     textAlign: TextAlign.center,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
@@ -308,13 +368,16 @@ class _CollectionScreenState extends State<CollectionScreen>
                       icon: widget.kind == 'playlist'
                           ? Icons.queue_music_rounded
                           : Icons.album_rounded,
-                      label: _kindLabel(collection.albumType),
+                      label: _kindLabel(albumType),
                     ),
-                    _MetaChip(
-                      icon: Icons.music_note_rounded,
-                      label: '${tracks.length} tracks',
-                    ),
-                    if (formatTotalDuration(tracks).isNotEmpty)
+                    if (loaded)
+                      _MetaChip(
+                        icon: Icons.music_note_rounded,
+                        label: tracks.length == 1
+                            ? '1 track'
+                            : '${tracks.length} tracks',
+                      ),
+                    if (loaded && formatTotalDuration(tracks).isNotEmpty)
                       _MetaChip(
                         icon: Icons.schedule,
                         label: formatTotalDuration(tracks),
@@ -326,7 +389,7 @@ class _CollectionScreenState extends State<CollectionScreen>
                   children: [
                     Expanded(
                       child: FilledButton.icon(
-                        onPressed: tracks.isEmpty
+                        onPressed: !loaded || tracks.isEmpty
                             ? null
                             : () => playTrack(
                                   context,
@@ -345,7 +408,7 @@ class _CollectionScreenState extends State<CollectionScreen>
                     const SizedBox(width: 12),
                     Expanded(
                       child: FilledButton.tonalIcon(
-                        onPressed: tracks.isEmpty
+                        onPressed: !loaded || tracks.isEmpty
                             ? null
                             : () => _shufflePlay(collection),
                         icon: const Icon(Icons.shuffle_rounded),
@@ -360,13 +423,13 @@ class _CollectionScreenState extends State<CollectionScreen>
               ],
             ),
           ),
-          const SizedBox(height: 24),
-          if (tracks.isEmpty)
+          SizedBox(height: loaded ? 24 : 20),
+          if (loaded && tracks.isEmpty)
             const EmptyState(
               icon: Icons.music_note_rounded,
               title: 'This collection has no tracks',
             )
-          else ...[
+          else if (loaded)
             Padding(
               padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
               child: Row(
@@ -400,7 +463,6 @@ class _CollectionScreenState extends State<CollectionScreen>
                 ],
               ),
             ),
-          ],
         ],
       ),
     );
@@ -426,6 +488,128 @@ class _CollectionScreenState extends State<CollectionScreen>
     if (widget.kind == 'playlist') return 'Playlist';
     if (albumType.isEmpty) return 'Album';
     return '${albumType[0].toUpperCase()}${albumType.substring(1)}';
+  }
+}
+
+class _CompactCollectionBar extends StatelessWidget {
+  final double topPad;
+  final String title;
+  final ValueNotifier<double> progress;
+  final List<Widget> actions;
+
+  const _CompactCollectionBar({
+    required this.topPad,
+    required this.title,
+    required this.progress,
+    required this.actions,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return ValueListenableBuilder<double>(
+      valueListenable: progress,
+      builder: (context, t, _) {
+        final sigma = 18.0 * t;
+        return SizedBox(
+          height: topPad + 56,
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: t <= 0.01
+                    ? const SizedBox.shrink()
+                    : ClipRect(
+                        child: BackdropFilter(
+                          filter: ui.ImageFilter.blur(
+                            sigmaX: sigma,
+                            sigmaY: sigma,
+                          ),
+                          child: ColoredBox(
+                            color: scheme.surfaceContainerHigh
+                                .withValues(alpha: 0.62 * t),
+                          ),
+                        ),
+                      ),
+              ),
+              Padding(
+                padding: EdgeInsets.fromLTRB(12, topPad, 12, 0),
+                child: SizedBox(
+                  height: 56,
+                  child: Row(
+                    children: [
+                      _FloatingBarButton(
+                        tooltip: 'Back',
+                        icon: Icons.arrow_back_rounded,
+                        onPressed: () => Navigator.of(context).maybePop(),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Opacity(
+                          opacity: t,
+                          child: Text(
+                            title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.w700,
+                              color: scheme.onSurface,
+                            ),
+                          ),
+                        ),
+                      ),
+                      for (var i = 0; i < actions.length; i++) ...[
+                        if (i > 0) const SizedBox(width: 6),
+                        actions[i],
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _FloatingBarButton extends StatelessWidget {
+  final String tooltip;
+  final IconData icon;
+  final Color? iconColor;
+  final VoidCallback onPressed;
+
+  const _FloatingBarButton({
+    required this.tooltip,
+    required this.icon,
+    this.iconColor,
+    required this.onPressed,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Tooltip(
+      message: tooltip,
+      child: Material(
+        color: scheme.surfaceContainerHigh.withValues(alpha: 0.72),
+        shape: const CircleBorder(),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onPressed,
+          child: SizedBox(
+            width: 40,
+            height: 40,
+            child: Icon(
+              icon,
+              size: 21,
+              color: iconColor ?? scheme.onSurface,
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }
 
@@ -493,69 +677,69 @@ class _TrackRow extends StatelessWidget {
             contentPadding: const EdgeInsets.only(left: 20, right: 4),
             horizontalTitleGap: 8,
             leading: SizedBox(
-            width: 28,
-            child: isCurrent
-                ? Center(
-                    child: PlayingBars(
-                      playing: PlayerController.instance.playing,
-                      size: 16,
+              width: 28,
+              child: isCurrent
+                  ? Center(
+                      child: PlayingBars(
+                        playing: PlayerController.instance.playing,
+                        size: 16,
+                      ),
+                    )
+                  : Text(
+                      '$index',
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                        fontWeight: FontWeight.w600,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
                     ),
-                  )
-                : Text(
-                    '$index',
-                    textAlign: TextAlign.center,
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      color: scheme.onSurfaceVariant,
-                      fontWeight: FontWeight.w600,
-                      fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+            title: Text(
+              track.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontWeight: isCurrent ? FontWeight.w800 : FontWeight.w600,
+                color: isCurrent ? scheme.primary : null,
+              ),
+            ),
+            subtitle: Text(
+              track.artists,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TrackOfflineBadge(track: track),
+                if (track.durationLabel.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 2),
+                    child: Text(
+                      track.durationLabel,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
                     ),
                   ),
-          ),
-          title: Text(
-            track.name,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontWeight: isCurrent ? FontWeight.w800 : FontWeight.w600,
-              color: isCurrent ? scheme.primary : null,
+                TrackMenuButton(
+                  track: track,
+                  queue: queue,
+                  index: listIndex,
+                  contextLabel: contextLabel,
+                ),
+              ],
+            ),
+            onTap: () => playTrack(
+              context,
+              track,
+              queue: queue,
+              index: listIndex,
+              contextLabel: contextLabel,
             ),
           ),
-          subtitle: Text(
-            track.artists,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TrackOfflineBadge(track: track),
-              if (track.durationLabel.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(right: 2),
-                  child: Text(
-                    track.durationLabel,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: scheme.onSurfaceVariant,
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                    ),
-                  ),
-                ),
-              TrackMenuButton(
-                track: track,
-                queue: queue,
-                index: listIndex,
-                contextLabel: contextLabel,
-              ),
-            ],
-          ),
-          onTap: () => playTrack(
-            context,
-            track,
-            queue: queue,
-            index: listIndex,
-            contextLabel: contextLabel,
-          ),
-        ),
         );
       },
     );

@@ -102,6 +102,8 @@ class _AppShellExampleState extends State<AppShellExample>
                 fullHorizontalOffset: _fullDx,
                 sharedArtwork: SharedMorphArtwork(
                   artworkUrl: track.images,
+                  trackKey: track.id,
+                  skipDirection: player.lastSkipDirection,
                   playing: player.playing && !player.loading,
                   progress: _sheetController.animation,
                 ),
