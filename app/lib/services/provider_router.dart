@@ -1,3 +1,5 @@
+import 'provider_guard.dart';
+
 /// Capability-based provider routing with source preference, fallback, and a
 /// small circuit breaker.
 ///
@@ -164,7 +166,8 @@ class ProviderRouter {
   }
 
   bool isCircuitOpen(String capability, String provider) =>
-      _breakers[_breakerKey(capability, provider)]?.isOpen(_clock()) ?? false;
+      !isAppleMusicSource(provider) &&
+      (_breakers[_breakerKey(capability, provider)]?.isOpen(_clock()) ?? false);
 
   /// Currently open breakers across all capabilities/providers.
   List<ProviderCircuitInfo> openCircuits() {
@@ -220,11 +223,17 @@ class ProviderRouter {
     final attempts = <String>[];
 
     for (final provider in candidates) {
-      final checkNow = _clock();
-      final breakerKey = _breakerKey(capability, provider);
-      final breaker = _breakers.putIfAbsent(breakerKey, _CircuitBreaker.new);
-      if (breaker.isOpen(checkNow)) {
-        final remaining = breaker.remaining(checkNow).inMilliseconds;
+      // Apple Music errors surface directly to the caller; the shared-owner
+      // streaming provider is never gated by client-side cooldown state.
+      final useCircuitBreaker = !isAppleMusicSource(provider);
+      final breaker = useCircuitBreaker
+          ? _breakers.putIfAbsent(
+              _breakerKey(capability, provider),
+              _CircuitBreaker.new,
+            )
+          : null;
+      if (breaker != null && breaker.isOpen(_clock())) {
+        final remaining = breaker.remaining(_clock()).inMilliseconds;
         failures.add(
           '$provider: circuit open for ${(remaining / 1000).ceil()}s',
         );
@@ -238,7 +247,7 @@ class ProviderRouter {
       try {
         final result = await invoke(provider, method, args);
         if (isUnsuccessfulProviderResult(result)) {
-          breaker.recordFailure(
+          breaker?.recordFailure(
             _clock(),
             threshold: failureThreshold,
             cooldown: cooldown,
@@ -251,7 +260,7 @@ class ProviderRouter {
           failures.add('$provider: $message');
           continue;
         }
-        breaker.recordSuccess();
+        breaker?.recordSuccess();
         return ProviderCallResult(
           value: attachProviderSource(result, provider),
           provider: provider,
@@ -263,7 +272,7 @@ class ProviderRouter {
           continue;
         }
         hadException = true;
-        breaker.recordFailure(
+        breaker?.recordFailure(
           _clock(),
           threshold: failureThreshold,
           cooldown: cooldown,

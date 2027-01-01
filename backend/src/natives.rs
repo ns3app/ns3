@@ -230,6 +230,30 @@ fn send_once(
     request.send()
 }
 
+/// Apple credential endpoints must always be reached directly so sensitive
+/// Authorization/Cookie/Media-User-Token headers never traverse a free or
+/// user-configured proxy (and never get replayed across proxy candidates).
+pub(crate) fn is_apple_host_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    const APPLE_DOMAINS: &[&str] = &["apple.com", "itunes.com", "mzstatic.com"];
+    APPLE_DOMAINS.iter().any(|domain| {
+        host == *domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
 pub(crate) fn send_with_proxy(
     env: &Env,
     method: &reqwest::Method,
@@ -241,6 +265,18 @@ pub(crate) fn send_with_proxy(
         *method,
         reqwest::Method::GET | reqwest::Method::HEAD | reqwest::Method::OPTIONS
     );
+    // Apple hosts carry account credentials and signed Apple responses. Always
+    // connect directly, ignoring Off/Free/Custom proxy routing.
+    if is_apple_host_url(url) {
+        return Ok(send_once(
+            &env.client,
+            method,
+            url,
+            headers,
+            body,
+            Duration::from_secs(30),
+        )?);
+    }
     let routing = crate::proxy::prepare_routing();
     match routing.mode {
         crate::proxy::ProxyMode::Off => Ok(send_once(
@@ -318,9 +354,11 @@ pub(crate) fn send_with_proxy(
                             }
                             return Ok(resp);
                         }
-                        // On 403/429 (common geo-block / rate-limit), retry
-                        // only idempotent requests when another proxy exists.
-                        if is_idempotent && (code == 403 || code == 429) && idx + 1 < total {
+                        // Retry geo-blocked (403) idempotent requests when
+                        // another proxy exists. Never replay a 429 across
+                        // proxies: it is an upstream rate-limit signal and
+                        // replaying only amplifies the load.
+                        if is_idempotent && code == 403 && idx + 1 < total {
                             fallback_resp = Some(resp);
                             continue;
                         }
@@ -846,4 +884,32 @@ fn build_filename(template: &str, metadata: &Value) -> String {
         index += 1;
     }
     sanitize_filename(&out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_apple_host_url;
+
+    #[test]
+    fn detects_apple_credential_and_media_hosts() {
+        assert!(is_apple_host_url("https://amp-api.music.apple.com/v1/me/storefront"));
+        assert!(is_apple_host_url("https://api.music.apple.com/v1/play/assets"));
+        assert!(is_apple_host_url("https://beta.music.apple.com/"));
+        assert!(is_apple_host_url("https://music.apple.com/us/album/1"));
+        assert!(is_apple_host_url("https://play.itunes.apple.com/license"));
+        assert!(is_apple_host_url("https://audio-ssl.itunes.apple.com/segment"));
+        assert!(is_apple_host_url("https://is1-ssl.mzstatic.com/image.png"));
+        assert!(is_apple_host_url("https://apple.com/"));
+    }
+
+    #[test]
+    fn rejects_spoofed_or_non_apple_hosts() {
+        assert!(!is_apple_host_url("https://notapple.com/"));
+        assert!(!is_apple_host_url("https://apple.com.evil.example/"));
+        assert!(!is_apple_host_url("https://evilapple.com/"));
+        assert!(!is_apple_host_url("https://api.music.apple.com.evil.example/"));
+        assert!(!is_apple_host_url("https://example.com/apple.com"));
+        assert!(!is_apple_host_url("not a url"));
+        assert!(!is_apple_host_url(""));
+    }
 }

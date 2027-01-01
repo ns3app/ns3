@@ -16,6 +16,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 
+import '../app_messenger.dart';
 import '../backend.dart';
 import '../models.dart';
 import '../paths.dart';
@@ -220,6 +221,12 @@ class PlayerController extends ChangeNotifier {
   // System EQ session & mid-stream recovery state.
   int? _activeAudioSessionId;
   String? _midStreamRetryTrackId;
+
+  // Tracks that failed with an Apple Music region/rights refusal. Used to
+  // auto-skip to the next playable queue track without retrying the same item.
+  final Set<String> _regionUnavailableKeys = {};
+  static const String _regionUnavailableMessage =
+      'Track not available in your region';
 
   // Local session persistence (restores queue + position without auto-playing).
   Timer? _sessionSaveTimer;
@@ -426,6 +433,8 @@ class PlayerController extends ChangeNotifier {
       case 'error':
         _onNativeDrmError(
           '${event['message'] ?? 'Apple Music playback failed'}',
+          kind: '${event['kind'] ?? ''}',
+          adamId: '${event['adamId'] ?? ''}',
         );
         break;
     }
@@ -444,6 +453,9 @@ class PlayerController extends ChangeNotifier {
     final playWhenReady = event['playWhenReady'] == true;
     _nativePlaying = playing;
     _nativePlayWhenReady = playWhenReady;
+    if (playing && _regionUnavailableKeys.isNotEmpty) {
+      _regionUnavailableKeys.clear();
+    }
 
     final posMs = (event['positionMs'] as num?)?.toInt() ?? 0;
     final bufMs = (event['bufferedMs'] as num?)?.toInt() ?? 0;
@@ -514,10 +526,112 @@ class PlayerController extends ChangeNotifier {
     _maybeScheduleSessionSave();
   }
 
-  void _onNativeDrmError(String message) {
+  bool _isRegionUnavailableError(String message, String kind) {
+    if (kind == 'region_unavailable') return true;
+    final text = message.toLowerCase();
+    return text.contains('not available in your region') ||
+        text.contains('failuretype=3077') ||
+        text.contains('failuretype: 3077') ||
+        text.contains('status=-1002') ||
+        text.contains('unavailable in storefront') ||
+        (text.contains('apple license') &&
+            text.contains('no longer available'));
+  }
+
+  Future<void> _handleRegionUnavailable(Track active, String retryKey) async {
+    if (!_regionUnavailableKeys.add(retryKey)) {
+      AppLog.instance.debug(
+        'player',
+        'duplicate region-unavailable error for ${active.id} ignored',
+      );
+      return;
+    }
+    final token = _loadToken;
+    _loading = false;
+    _appleAuthRequired = false;
+    _error = _regionUnavailableMessage;
+    _needsReload = true;
+    _nativePlaying = false;
+    _nativePlayWhenReady = false;
+    _processing = ProcessingState.idle;
+    AppLog.instance.warn(
+      'player',
+      'Apple Music region unavailable for ${active.id} '
+          '(chain=${_regionUnavailableKeys.length}, queue=${_queue.length})',
+    );
+    _emitProgress(force: true);
+    notifyListeners();
+    _publishState();
+
+    if (_usingNativeDrm || _nativePreparing) {
+      await _stopNativePlayback();
+    }
+    if (token != _loadToken ||
+        current == null ||
+        _trackIdentity(current!) != retryKey) {
+      return;
+    }
+
+    final excluded = _regionUnavailableIndices();
+    final next = _nextIndex(
+      excluding: excluded,
+      wrapAllowed: _loopMode == LoopMode.all,
+    );
+    final canSkip = _playIntent &&
+        _regionUnavailableKeys.length <= _maxAutoSkip &&
+        (next != null || _autoplayRecommendations);
+    if (!canSkip) {
+      _playIntent = false;
+      AppLog.instance.info(
+        'player',
+        'no playable next track after region-unavailable ${active.id}',
+      );
+      notifyListeners();
+      _publishState();
+      return;
+    }
+
+    showAppNotice(_regionUnavailableMessage);
+    AppLog.instance.info(
+      'player',
+      'auto-skipping region-unavailable ${active.id} to next track',
+    );
+    _playIntent = true;
+    await _advance(auto: true, excludedKeys: _regionUnavailableKeys);
+  }
+
+  Set<int> _regionUnavailableIndices() {
+    if (_regionUnavailableKeys.isEmpty) return const <int>{};
+    final out = <int>{};
+    for (var i = 0; i < _queue.length; i++) {
+      if (_regionUnavailableKeys.contains(_trackIdentity(_queue[i]))) {
+        out.add(i);
+      }
+    }
+    return out;
+  }
+
+  void _onNativeDrmError(
+    String message, {
+    String kind = '',
+    String adamId = '',
+  }) {
     final active = current;
     if (active == null) return;
+    if (adamId.isNotEmpty && adamId != active.id) {
+      AppLog.instance.debug(
+        'player',
+        'ignoring stale native DRM error for $adamId '
+            '(current=${active.id})',
+      );
+      return;
+    }
     final retryKey = _trackIdentity(active);
+    if (isAppleMusicSource(active.source) &&
+        _isRegionUnavailableError(message, kind)) {
+      unawaited(_handleRegionUnavailable(active, retryKey));
+      return;
+    }
     if (isAppleMusicSource(active.source) && _isAppleAuthError(message)) {
       final shared = AppleMusicAuthService.hasSharedOwnerSession;
       _loading = false;
@@ -766,6 +880,69 @@ class PlayerController extends ChangeNotifier {
     _latestStreamCache.removeWhere((key, _) => key.startsWith(prefix));
   }
 
+  String _rawAppleMediaToken(Map<String, String> props) {
+    String direct = '';
+    String xApple = '';
+    String cookie = '';
+    for (final entry in props.entries) {
+      final key = entry.key.trim().toLowerCase();
+      final value = entry.value.trim();
+      if (value.isEmpty) continue;
+      if (key == 'media-user-token') {
+        direct = value;
+      } else if (key == 'x-apple-music-user-token') {
+        xApple = value;
+      } else if (key == 'cookie') {
+        cookie = value;
+      }
+    }
+    if (direct.isNotEmpty) return direct;
+    if (xApple.isNotEmpty) return xApple;
+    for (final part in cookie.split(';')) {
+      final index = part.indexOf('=');
+      if (index <= 0) continue;
+      if (part.substring(0, index).trim() == 'media-user-token') {
+        return part.substring(index + 1).trim();
+      }
+    }
+    return '';
+  }
+
+  String _normalizeAppleToken(String raw) {
+    final text = raw.trim();
+    if (text.isEmpty) return '';
+    bool valid(String value) {
+      if (value.length < 16 || value.length > 20000) return false;
+      return RegExp(r'^[A-Za-z0-9+/=_.-]+$').hasMatch(value);
+    }
+
+    if (valid(text)) return text;
+    final unquoted = text.replaceAll(RegExp(r'''^["']+|["']+$'''), '').trim();
+    if (unquoted != text && valid(unquoted)) return unquoted;
+    if (text.contains('%')) {
+      try {
+        final decoded = Uri.decodeComponent(text).trim();
+        if (valid(decoded)) return decoded;
+      } catch (_) {}
+    }
+    final spaced = text.replaceAll(' ', '+');
+    if (valid(spaced)) return spaced;
+    final compact = text.replaceAll(RegExp(r'\s+'), '');
+    if (valid(compact)) return compact;
+    return '';
+  }
+
+  String _appleMediaToken(Map<String, String> props) =>
+      _normalizeAppleToken(_rawAppleMediaToken(props));
+
+  String _appleTokenShape(String token) {
+    if (token.isEmpty) return 'missing';
+    final valid = RegExp(r'^[A-Za-z0-9+/=_.-]+$').hasMatch(token);
+    final padding =
+        token.length - token.replaceFirst(RegExp(r'=+$'), '').length;
+    return 'len=${token.length} valid=$valid padding=$padding';
+  }
+
   /// Fetches lyrics for [trackId] via the extension that supplied it first,
   /// falling back to the legacy provider chain, cached in memory.
   Future<LyricsResult> fetchLyrics(
@@ -919,6 +1096,7 @@ class PlayerController extends ChangeNotifier {
       _captureOutgoingOutcome();
     }
     _appleAuthPrompted = false;
+    _regionUnavailableKeys.clear();
     AppLog.instance.info(
       'player',
       'playTrack ${track.id} "${track.name}" '
@@ -977,6 +1155,7 @@ class PlayerController extends ChangeNotifier {
   Future<void> jumpToQueueIndex(int index) async {
     if (index < 0 || index >= _queue.length) return;
     _appleAuthPrompted = false;
+    _regionUnavailableKeys.clear();
     if (_index >= 0 && _index != index) {
       _lastSkipDirection = index > _index ? 1 : -1;
       _captureOutgoingOutcome();
@@ -992,6 +1171,7 @@ class PlayerController extends ChangeNotifier {
   Future<void> retryCurrent() async {
     if (current == null) return;
     _appleAuthPrompted = false;
+    _regionUnavailableKeys.clear();
     await _loadCurrent();
   }
 
@@ -1000,6 +1180,7 @@ class PlayerController extends ChangeNotifier {
     final track = current;
     if (track == null) return;
     _appleAuthPrompted = false;
+    _regionUnavailableKeys.clear();
     _evictStreamCache(track, LibraryStore.instance.audioQuality);
     if (!isAppleMusicSource(track.source)) {
       await SongCacheManager.instance.remove(track.id, source: track.source);
@@ -1053,10 +1234,6 @@ class PlayerController extends ChangeNotifier {
   Future<bool> _appleMusicTokenConfigured(BackendClient backend) async {
     try {
       final payload = await backend.settingsPayloadFor(kAppleMusicSource);
-      final settings = payload['settings'];
-      if (settings is Map && '${settings['appleQuality'] ?? ''}' == 'Preview') {
-        return true;
-      }
       final secrets = payload['secretsSet'];
       if (secrets is List &&
           secrets.any((entry) => '$entry' == 'appleMediaUserToken')) {
@@ -1066,6 +1243,32 @@ class PlayerController extends ChangeNotifier {
       // Treat an unreadable settings payload as not connected.
     }
     return false;
+  }
+
+  /// Called after the Apple extension package is installed or updated. Any
+  /// cached stream was resolved by the previous package/token state, so drop
+  /// it and let the next play resolve fresh DRM license properties.
+  void onAppleMusicExtensionUpdated() {
+    _appleAuthPrompted = false;
+    _evictAppleStreamCache();
+    AppLog.instance.info(
+      'player',
+      'apple stream cache cleared after extension update',
+    );
+    final active = current;
+    if (!_appleAuthRequired ||
+        active == null ||
+        !isAppleMusicSource(active.source)) {
+      return;
+    }
+    _appleAuthRequired = false;
+    _error = null;
+    _needsReload = true;
+    _nativePlaying = false;
+    _nativePlayWhenReady = false;
+    _processing = ProcessingState.idle;
+    notifyListeners();
+    _publishState();
   }
 
   /// Called after Apple Music authorization succeeds, including when the user
@@ -1128,6 +1331,7 @@ class PlayerController extends ChangeNotifier {
     final backend = _backend;
     final active = current;
     if (backend == null || active == null || _appleAuthBusy) return;
+    _regionUnavailableKeys.clear();
     if (AppleMusicAuthService.hasSharedOwnerSession) {
       await AppleMusicAuthService.applySharedOwnerSession(backend);
       _appleAuthRequired = false;
@@ -1164,6 +1368,8 @@ class PlayerController extends ChangeNotifier {
     final text = message.toLowerCase();
     return text.contains('2002') ||
         text.contains('session has ended') ||
+        text.contains('session token') ||
+        text.contains('session is unavailable') ||
         text.contains('sign in again') ||
         text.contains('media-user-token') ||
         text.contains('not authorized') ||
@@ -1198,8 +1404,27 @@ class PlayerController extends ChangeNotifier {
     if (!forceRefresh) {
       final cached = _streamCache[cacheKey];
       if (cached != null && cached.isFresh) {
-        AppLog.instance.debug('player', 'stream URL cache hit for ${track.id}');
-        return cached;
+        final appleSource = isAppleMusicSource(track.source);
+        final invalidAppleStream = appleSource &&
+            (!cached.needsDrm ||
+                cached.quality.trim().toLowerCase() == 'preview');
+        final missingAppleToken = appleSource &&
+            cached.needsDrm &&
+            _appleMediaToken(cached.keyRequestProperties).isEmpty;
+        if (!invalidAppleStream && !missingAppleToken) {
+          AppLog.instance.debug(
+            'player',
+            'stream URL cache hit for ${track.id}',
+          );
+          return cached;
+        }
+        AppLog.instance.info(
+          'player',
+          invalidAppleStream
+              ? 'dropping cached non-DRM/preview apple stream for ${track.id}'
+              : 'dropping cached apple stream without media token for ${track.id}',
+        );
+        _evictStreamCache(track, quality);
       }
     }
 
@@ -1216,10 +1441,20 @@ class PlayerController extends ChangeNotifier {
     }
     final info = StreamInfo.fromJson(Map<String, dynamic>.from(raw));
     if (!info.success || !info.hasPlayableUri) {
+      final message = info.error.isNotEmpty
+          ? info.error
+          : 'No playable stream found for this track';
+      throw Exception(message);
+    }
+    if (isAppleMusicSource(track.source) &&
+        (!info.needsDrm || info.quality.trim().toLowerCase() == 'preview')) {
+      AppLog.instance.warn(
+        'player',
+        'rejecting non-full-track apple stream for ${track.id} '
+            'quality=${info.quality} drm=${info.needsDrm}',
+      );
       throw Exception(
-        info.error.isNotEmpty
-            ? info.error
-            : 'No playable stream found for this track',
+        'Apple Music full-track stream is unavailable. Preview playback is disabled.',
       );
     }
     _streamCache[cacheKey] = info;
@@ -1245,6 +1480,7 @@ class PlayerController extends ChangeNotifier {
   Future<bool> _loadCurrent({
     bool autoAdvance = false,
     bool isRetry = false,
+    bool fromAdvance = false,
     Duration? initialPosition,
   }) async {
     final track = current;
@@ -1285,8 +1521,12 @@ class PlayerController extends ChangeNotifier {
     if (track.images.isNotEmpty) {
       unawaited(ArtworkPaletteExtractor.instance.extract(track.images));
     }
-    unawaited(_enrichTrack(track, token: token));
-    unawaited(LyricsService.instance.prefetch(track));
+    // Apple Music playback is online-only; skip extra provider metadata
+    // refreshes so shared-account streaming does not amplify Apple API calls.
+    if (!isAppleTrack) {
+      unawaited(_enrichTrack(track, token: token));
+      unawaited(LyricsService.instance.prefetch(track));
+    }
     _warmUpcomingArtwork();
     _emitProgress(force: true);
     notifyListeners();
@@ -1490,10 +1730,24 @@ class PlayerController extends ChangeNotifier {
             throw Exception('Apple Music stream has no HLS manifest URL');
           }
           final props = info.keyRequestProperties;
+          final rawAppleToken = _rawAppleMediaToken(props);
+          final appleToken = _normalizeAppleToken(rawAppleToken);
+          AppLog.instance.info(
+            'player',
+            'apple drm props ext=${backend.extensionInfo(kAppleMusicSource)?.version ?? '?'} '
+                'mediaToken=${_appleTokenShape(rawAppleToken)} '
+                'usable=${appleToken.isNotEmpty}',
+          );
+          if (appleToken.isEmpty) {
+            _evictStreamCache(track, quality);
+            throw Exception('Apple Music session is unavailable.');
+          }
           final nativeArgs = <String, dynamic>{
             'masterUrl': masterUrl,
             'licenseServerUrl': info.licenseServerUrl,
             'pssh': info.pssh,
+            'mediaUrl': info.hlsMediaUrl,
+            'mediaPlaylist': info.hlsMediaPlaylist,
             'keyRequestProperties': props,
             'headers': headers,
             'adamId': props['adamId']?.isNotEmpty == true
@@ -1515,10 +1769,9 @@ class PlayerController extends ChangeNotifier {
           try {
             await NativeDrmPlayer.instance.load(nativeArgs);
           } on PlatformException catch (error) {
-            throw Exception(
-              '${error.message ?? error.code}'
-                  .replaceFirst(RegExp(r'^Exception:\s*'), ''),
-            );
+            final message = '${error.message ?? error.code}'
+                .replaceFirst(RegExp(r'^Exception:\s*'), '');
+            throw Exception(message);
           } finally {
             if (token == _loadToken) _nativePreparing = false;
           }
@@ -1695,6 +1948,8 @@ class PlayerController extends ChangeNotifier {
         await _stopNativePlayback(force: nativeLoadStarted);
         if (wasNative) _processing = ProcessingState.idle;
       }
+      final message =
+          error.toString().replaceFirst(RegExp(r'^Exception:\s*'), '');
       // Retry once with a freshly resolved URL on HTTP 403 / 410 expiry.
       if (!isRetry &&
           !track.id.startsWith('local:') &&
@@ -1719,8 +1974,8 @@ class PlayerController extends ChangeNotifier {
         );
       }
       _loading = false;
-      final message =
-          error.toString().replaceFirst(RegExp(r'^Exception:\s*'), '');
+      final regionUnavailable =
+          isAppleTrack && _isRegionUnavailableError(message, '');
       if (isAppleTrack && _isAppleAuthError(message)) {
         final shared = AppleMusicAuthService.hasSharedOwnerSession;
         _appleAuthRequired = !shared;
@@ -1732,6 +1987,10 @@ class PlayerController extends ChangeNotifier {
         _nativePlaying = false;
         _nativePlayWhenReady = false;
         _processing = ProcessingState.idle;
+      } else if (regionUnavailable) {
+        _error = _regionUnavailableMessage;
+        // Keep play intent so an explicit play can auto-skip; the async
+        // native handler makes the same decision after a license refusal.
       } else {
         _error = message;
         if (!autoAdvance) {
@@ -1747,6 +2006,14 @@ class PlayerController extends ChangeNotifier {
       _playingOffline = false;
       _publishState();
       notifyListeners();
+      if (regionUnavailable) {
+        if (fromAdvance) {
+          _regionUnavailableKeys.add(_trackIdentity(track));
+          showAppNotice(_regionUnavailableMessage);
+        } else {
+          await _handleRegionUnavailable(track, _trackIdentity(track));
+        }
+      }
       return false;
     }
   }
@@ -1852,6 +2119,9 @@ class PlayerController extends ChangeNotifier {
       }
     } else if (state.playing) {
       _startAckDeadlineMs = 0;
+      if (_regionUnavailableKeys.isNotEmpty) {
+        _regionUnavailableKeys.clear();
+      }
       if (nowMs >= _pauseAckDeadlineMs &&
           !_playIntent &&
           current != null &&
@@ -2201,13 +2471,17 @@ class PlayerController extends ChangeNotifier {
       unawaited(ArtworkPaletteExtractor.instance.extract(track.images));
     }
     if (!track.id.startsWith('local:')) {
-      unawaited(LyricsService.instance.prefetch(track));
-      unawaited(_enrichTrack(track));
+      // Do not prefetch lyrics or provider metadata for upcoming Apple tracks;
+      // shared-account Apple API calls stay limited to the active playback.
+      if (!isAppleMusicSource(track.source)) {
+        unawaited(LyricsService.instance.prefetch(track));
+        unawaited(_enrichTrack(track));
+      }
     }
     if (track.id.startsWith('local:')) return;
     if (isAppleMusicSource(track.source)) {
       // Online streaming only: never resolve, pre-cache, or download Apple
-      // Music tracks (including clear preview fallbacks).
+      // Music tracks.
       return;
     }
     if (DownloadsManager.instance.isDownloadedSync(
@@ -2421,6 +2695,7 @@ class PlayerController extends ChangeNotifier {
     _queueEpoch++;
     _shuffleHistory.clear();
     _radioStartIndex = -1;
+    _regionUnavailableKeys.clear();
     if (keepCurrent && current != null) {
       final active = current!;
       _queue
@@ -2458,7 +2733,10 @@ class PlayerController extends ChangeNotifier {
     }
   }
 
-  Future<void> next() => _advance(auto: false);
+  Future<void> next() {
+    _regionUnavailableKeys.clear();
+    return _advance(auto: false);
+  }
 
   int? _nextIndex({Set<int> excluding = const {}, bool wrapAllowed = false}) {
     final total = _queue.length;
@@ -2490,7 +2768,10 @@ class PlayerController extends ChangeNotifier {
     return null;
   }
 
-  Future<void> _advance({required bool auto}) async {
+  Future<void> _advance({
+    required bool auto,
+    Set<String>? excludedKeys,
+  }) async {
     if (_queue.isEmpty) return;
     if (!auto) {
       _appleAuthPrompted = false;
@@ -2503,6 +2784,13 @@ class PlayerController extends ChangeNotifier {
           'loop=$_loopMode shuffle=$_shuffle autoplay=$_autoplayRecommendations',
     );
     final failed = <int>{};
+    if (excludedKeys != null && excludedKeys.isNotEmpty) {
+      for (var i = 0; i < _queue.length; i++) {
+        if (excludedKeys.contains(_trackIdentity(_queue[i]))) {
+          failed.add(i);
+        }
+      }
+    }
     while (true) {
       var next = _nextIndex(
         excluding: failed,
@@ -2543,18 +2831,29 @@ class PlayerController extends ChangeNotifier {
         }
       }
 
-      if (next == null) return;
+      if (next == null) {
+        _playIntent = false;
+        notifyListeners();
+        _publishState();
+        return;
+      }
       if (previousIndex >= 0 && previousIndex != next) {
         _pushShuffleHistory(previousIndex);
       }
       _lastSkipDirection = 1;
       _index = next;
       final tokenBefore = _loadToken;
-      final loaded = await _loadCurrent(autoAdvance: auto);
-      if (loaded || !auto) return;
+      final loaded = await _loadCurrent(
+        autoAdvance: auto,
+        fromAdvance: true,
+      );
+      if (loaded) return;
       if (!_playIntent || _loadToken != tokenBefore + 1) {
         return;
       }
+      final regionFailed =
+          _regionUnavailableKeys.contains(_trackIdentity(_queue[next]));
+      if (!auto && !regionFailed) return;
       failed.add(next);
       final limit = math.min(_queue.length, _maxAutoSkip);
       if (failed.length >= limit) {
@@ -2573,6 +2872,7 @@ class PlayerController extends ChangeNotifier {
   Future<void> previous() async {
     if (_queue.isEmpty) return;
     _appleAuthPrompted = false;
+    _regionUnavailableKeys.clear();
     if (_playbackPosition > const Duration(seconds: 4)) {
       await seek(Duration.zero);
       return;
@@ -2611,6 +2911,7 @@ class PlayerController extends ChangeNotifier {
     }
     if (_needsReload || _processing == ProcessingState.idle) {
       _appleAuthPrompted = false;
+      _regionUnavailableKeys.clear();
       await _loadCurrent();
       return;
     }
@@ -2701,6 +3002,7 @@ class PlayerController extends ChangeNotifier {
     _pauseAckDeadlineMs = DateTime.now().millisecondsSinceEpoch + 800;
     _playIntent = false;
     _loading = false;
+    _regionUnavailableKeys.clear();
     _loadToken++;
     _scheduleSessionSave(immediate: true);
     try {

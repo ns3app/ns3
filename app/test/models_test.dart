@@ -50,6 +50,23 @@ void main() {
     );
   });
 
+  test('StreamInfo parses pre-resolved Apple HLS media playlist fields', () {
+    final info = StreamInfo.fromJson({
+      'url': 'https://audio.itunes.apple.com/master.m3u8',
+      'manifest_url': 'https://audio.itunes.apple.com/master.m3u8',
+      'hls_url': 'https://audio.itunes.apple.com/master.m3u8',
+      'hls_media_url': 'https://audio.itunes.apple.com/media.m3u8',
+      'hls_media_playlist': '#EXTM3U\n#EXT-X-VERSION:7\n',
+      'format': 'hls',
+      'drm': true,
+      'license_server_url': 'https://play.itunes.apple.com/license',
+      'pssh': 'AAAA',
+    });
+    expect(info.hlsMediaUrl, 'https://audio.itunes.apple.com/media.m3u8');
+    expect(info.hlsMediaPlaylist, contains('#EXTM3U'));
+    expect(info.needsDrm, isTrue);
+  });
+
   test('StreamInfo marks explicit failure and empty URLs as unsuccessful', () {
     final failed = StreamInfo.fromJson({
       'success': false,

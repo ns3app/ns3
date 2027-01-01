@@ -244,7 +244,7 @@ class _ExtensionSettingsFormState extends State<ExtensionSettingsForm> {
           widget.backend,
         );
         if (!mounted) return;
-        _showMessage('Owner session exported to $path');
+        _showMessage('Owner session exported to app-private file: $path');
         return;
       } else {
         await widget.backend.callExtension(widget.extension.name, action, []);

@@ -1174,6 +1174,11 @@ class StreamInfo {
   final String manifestUrl;
   final String streamType;
 
+  /// Pre-resolved Apple media playlist URL/body (in-memory only) so the
+  /// native player does not fetch the master and media playlists again.
+  final String hlsMediaUrl;
+  final String hlsMediaPlaylist;
+
   /// Optional request headers (for example provider auth) needed to fetch the
   /// audio stream. Never displayed in UI or logs.
   final Map<String, String> headers;
@@ -1209,6 +1214,8 @@ class StreamInfo {
     this.keyRequestProperties = const {},
     this.manifestUrl = '',
     this.streamType = 'segmented',
+    this.hlsMediaUrl = '',
+    this.hlsMediaPlaylist = '',
     this.headers = const {},
   });
 
@@ -1273,6 +1280,10 @@ class StreamInfo {
       keyRequestProperties: props,
       manifestUrl: manifestUrl,
       streamType: '${json['stream_type'] ?? 'segmented'}',
+      hlsMediaUrl:
+          '${json['hls_media_url'] ?? json['media_playlist_url'] ?? ''}',
+      hlsMediaPlaylist:
+          '${json['hls_media_playlist'] ?? json['media_playlist'] ?? ''}',
       headers: headers,
     );
   }

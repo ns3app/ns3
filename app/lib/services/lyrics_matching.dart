@@ -486,7 +486,7 @@ class LyricsMatching {
       }
       final stripped = t
           .replaceAll(RegExp(r'\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]'), '')
-          .replaceAll(RegExp(r'<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>'), '')
+          .replaceAll(RegExp(r'</?\d{1,3}:\d{2}(?:[.:]\d{1,3})?>'), '')
           .trim();
       if (stripped.isNotEmpty &&
           !RegExp(r'^[♪♫\s.\-•]+$').hasMatch(stripped) &&

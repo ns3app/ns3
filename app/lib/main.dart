@@ -5,18 +5,17 @@ import 'package:dynamic_color/dynamic_color.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'app_messenger.dart';
 import 'backend.dart';
 import 'paths.dart';
 import 'routes/page_transitions.dart';
 import 'screens/logs_screen.dart';
 import 'services/app_log.dart';
-import 'services/apple_music_auth.dart';
 import 'services/audio_handler.dart';
 import 'services/extension_settings.dart';
+import 'services/extension_update_service.dart';
 import 'services/library_store.dart';
 import 'services/player_controller.dart';
-import 'services/provider_guard.dart';
-import 'services/proxy_service.dart';
 import 'services/user_profile_store.dart';
 import 'shell/app_shell.dart';
 import 'widgets/common.dart';
@@ -65,30 +64,6 @@ void _extensionManagerLog(
   }
 }
 
-Future<void> _applyExtensionPostSync(
-  BackendClient client, {
-  required bool refreshAppleSession,
-}) async {
-  if (refreshAppleSession &&
-      AppleMusicAuthService.hasSharedOwnerSession &&
-      client.extensionInfo(kAppleMusicSource) != null) {
-    await AppleMusicAuthService.applySharedOwnerSession(client);
-  }
-  if (client.extensions.isNotEmpty) {
-    await ExtensionSettings.instance.load(client);
-    await ProxyService.instance.syncFromStore(client);
-  }
-}
-
-Future<void> _syncExtensionsInBackground(BackendClient client) async {
-  final summary = await client.syncDefaultRegistry();
-  if (summary.changed) {
-    final appleChanged = summary.installed.contains(kAppleMusicSource) ||
-        summary.updated.contains(kAppleMusicSource);
-    await _applyExtensionPostSync(client, refreshAppleSession: appleChanged);
-  }
-}
-
 /// Starts the extension manager from locally installed packages and connects
 /// to the remote ns3 extension registry.
 ///
@@ -111,14 +86,13 @@ Future<BackendClient> bootBackend({
 
     final client = BackendClient.fromManager(created);
     if (client.extensions.isEmpty) {
-      final summary = await client.syncDefaultRegistry(onStatus: onStatus);
-      await _applyExtensionPostSync(
-        client,
-        refreshAppleSession: summary.installed.contains(kAppleMusicSource),
-      );
+      await ExtensionUpdateService.syncNow(client, onStatus: onStatus);
     } else {
-      await _applyExtensionPostSync(client, refreshAppleSession: true);
-      unawaited(_syncExtensionsInBackground(client));
+      await ExtensionUpdateService.applyPostSync(
+        client,
+        refreshAppleSession: true,
+      );
+      unawaited(ExtensionUpdateService.syncIfDue(client));
     }
 
     final loadedCount = created.extensions.where((info) => info.loaded).length;
@@ -553,6 +527,7 @@ class Ns3App extends StatelessWidget {
           child: MaterialApp(
             title: 'ns3',
             debugShowCheckedModeBanner: false,
+            scaffoldMessengerKey: appScaffoldMessengerKey,
             theme: ns3Theme(Brightness.light, seed),
             darkTheme: ns3Theme(Brightness.dark, seed, store.amoledBlack),
             themeMode: store.themeMode,

@@ -20,7 +20,6 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.content.ContentUris
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -41,6 +40,7 @@ import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.net.URLDecoder
 import java.util.UUID
 
 class MainActivity : AudioServiceActivity() {
@@ -270,58 +270,65 @@ class MainActivity : AudioServiceActivity() {
         super.onDestroy()
     }
 
+    /**
+     * Best-effort removal of exports written by older builds to public
+     * Download/MediaStore. Owner credentials must stay app-private.
+     */
+    private fun cleanupLegacyOwnerExport(fileName: String) {
+        runCatching {
+            getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                ?.let { File(it, fileName) }
+                ?.takeIf { it.exists() }
+                ?.delete()
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        runCatching {
+            val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            contentResolver.query(
+                collection,
+                arrayOf(MediaStore.MediaColumns._ID),
+                "${MediaStore.Downloads.DISPLAY_NAME} = ?",
+                arrayOf(fileName),
+                null,
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val existing = ContentUris.withAppendedId(collection, cursor.getLong(0))
+                    runCatching { contentResolver.delete(existing, null, null) }
+                }
+            }
+        }
+    }
+
+    /**
+     * Writes the owner session export to app-private no-backup storage. The
+     * file is never placed in shared/public storage and is excluded from
+     * Android backup because it contains Apple credentials.
+     */
     private fun writeOwnerSecrets(json: String): String? {
         val fileName = "ns3-owner-secrets.json"
+        cleanupLegacyOwnerExport(fileName)
         return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
-                try {
-                    contentResolver.query(
-                        collection,
-                        arrayOf(MediaStore.MediaColumns._ID),
-                        "${MediaStore.Downloads.DISPLAY_NAME} = ?",
-                        arrayOf(fileName),
-                        null,
-                    )?.use { cursor ->
-                        while (cursor.moveToNext()) {
-                            val id = cursor.getLong(0)
-                            val existing = ContentUris.withAppendedId(collection, id)
-                            runCatching { contentResolver.delete(existing, null, null) }
-                        }
-                    }
-                } catch (_: Exception) {}
-                val values = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                    put(MediaStore.Downloads.MIME_TYPE, "application/json")
-                    put(
-                        MediaStore.Downloads.RELATIVE_PATH,
-                        Environment.DIRECTORY_DOWNLOADS,
-                    )
-                    put(MediaStore.Downloads.IS_PENDING, 1)
-                }
-                val uri = contentResolver.insert(collection, values) ?: return null
-                try {
-                    val stream = contentResolver.openOutputStream(uri)
-                        ?: error("output stream unavailable")
-                    stream.use { output ->
-                        output.write(json.toByteArray(Charsets.UTF_8))
-                    }
-                    values.clear()
-                    values.put(MediaStore.Downloads.IS_PENDING, 0)
-                    contentResolver.update(uri, values, null, null)
-                    "/sdcard/Download/$fileName"
-                } catch (_: Exception) {
-                    runCatching { contentResolver.delete(uri, null, null) }
-                    null
-                }
-            } else {
-                val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-                    ?: return null
-                dir.mkdirs()
-                val file = File(dir, fileName)
-                file.writeText(json, Charsets.UTF_8)
-                file.absolutePath
+            val dir = noBackupFilesDir
+            if (!dir.exists() && !dir.mkdirs()) return null
+            val file = File(dir, fileName)
+            val temp = File(dir, "$fileName.tmp")
+            temp.writeText(json, Charsets.UTF_8)
+            runCatching {
+                temp.setReadable(false, false)
+                temp.setWritable(false, false)
+                temp.setExecutable(false, false)
+                temp.setReadable(true, true)
+                temp.setWritable(true, true)
             }
+            if (file.exists() && !file.delete()) {
+                runCatching { temp.delete() }
+                return null
+            }
+            if (!temp.renameTo(file)) {
+                runCatching { temp.delete() }
+                return null
+            }
+            file.absolutePath
         } catch (_: Exception) {
             null
         }
@@ -489,6 +496,17 @@ class MainActivity : AudioServiceActivity() {
             override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean =
                 !isAppleAuthPageUrl(Uri.parse(url))
 
+            override fun onPageStarted(
+                view: WebView,
+                url: String?,
+                favicon: android.graphics.Bitmap?,
+            ) {
+                tryCompleteAppleMusicAuthFromUrl(
+                    Uri.parse(url ?: return),
+                    "main-page",
+                )
+            }
+
             override fun onRenderProcessGone(
                 view: WebView,
                 detail: RenderProcessGoneDetail,
@@ -542,6 +560,10 @@ class MainActivity : AudioServiceActivity() {
             return false
         }
         configureAppleMusicBaseSettings(popup)
+        popup.addJavascriptInterface(
+            AppleMusicAuthBridge(appleMusicAuthNonce),
+            APPLE_AUTH_BRIDGE,
+        )
         popup.settings.setSupportMultipleWindows(false)
         popup.settings.loadWithOverviewMode = true
         popup.settings.useWideViewPort = true
@@ -551,6 +573,10 @@ class MainActivity : AudioServiceActivity() {
                 request: WebResourceRequest,
             ): WebResourceResponse? {
                 if (isAppleAuthHost(request.url)) {
+                    tryCompleteAppleMusicAuthFromUrl(
+                        request.url,
+                        "popup-intercept",
+                    )
                     return appleAuthAssetResponse(request.url, includePage = false)
                 }
                 return null
@@ -559,13 +585,43 @@ class MainActivity : AudioServiceActivity() {
             override fun shouldOverrideUrlLoading(
                 view: WebView,
                 request: WebResourceRequest,
-            ): Boolean = false
+            ): Boolean =
+                request.isForMainFrame &&
+                    tryCompleteAppleMusicAuthFromUrl(
+                        request.url,
+                        "popup-override",
+                    )
 
             @Deprecated("Deprecated in Java")
-            override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean = false
+            override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean =
+                tryCompleteAppleMusicAuthFromUrl(
+                    Uri.parse(url),
+                    "popup-override",
+                )
+
+            override fun onPageStarted(
+                view: WebView,
+                url: String?,
+                favicon: android.graphics.Bitmap?,
+            ) {
+                val uri = Uri.parse(url ?: return)
+                if (tryCompleteAppleMusicAuthFromUrl(uri, "popup-start")) {
+                    runCatching { view.stopLoading() }
+                    return
+                }
+                if (isAppleAuthDomain(uri)) {
+                    injectAppleMusicTokenCapture(view)
+                }
+            }
 
             override fun onPageFinished(view: WebView, url: String?) {
-                if (isAppleAuthHost(Uri.parse(url ?: ""))) {
+                val uri = Uri.parse(url ?: "")
+                if (tryCompleteAppleMusicAuthFromUrl(uri, "popup-finish")) return
+                if (isAppleAuthDomain(uri)) {
+                    injectAppleMusicTokenCapture(view)
+                    return
+                }
+                if (isAppleAuthHost(uri)) {
                     closeAppleMusicAuthPopup(view)
                 }
             }
@@ -614,6 +670,337 @@ class MainActivity : AudioServiceActivity() {
         Handler(Looper.getMainLooper()).post {
             runCatching { window.destroy() }
         }
+    }
+
+    private fun isAppleAuthDomain(uri: Uri): Boolean {
+        if (!uri.scheme.equals("https", ignoreCase = true)) return false
+        val host = uri.host?.lowercase() ?: return false
+        return host == "apple.com" || host.endsWith(".apple.com")
+    }
+
+    private fun isAppleTokenChar(ch: Char): Boolean =
+        ch.isLetterOrDigit() ||
+            ch == '+' ||
+            ch == '/' ||
+            ch == '=' ||
+            ch == '_' ||
+            ch == '-' ||
+            ch == '.'
+
+    private fun normalizedAppleMusicUserToken(raw: String?): String {
+        val text = raw?.trim().orEmpty()
+        if (text.isEmpty()) return ""
+        fun valid(value: String): Boolean =
+            value.length in 16..20000 && value.all(::isAppleTokenChar)
+        if (valid(text)) return text
+        val unquoted = text.trim('"', '\'')
+        if (unquoted != text && valid(unquoted)) return unquoted
+        if (text.contains('%')) {
+            val decoded = runCatching {
+                URLDecoder.decode(text.replace("+", "%2B"), "UTF-8").trim()
+            }.getOrNull()
+            if (decoded != null && valid(decoded)) return decoded
+        }
+        // Older auth captures sometimes lost base64 "+" to form decoding,
+        // which turns it into spaces. Recover it when the rest is valid.
+        val withPlus = text.replace(' ', '+')
+        if (valid(withPlus)) return withPlus
+        val compact = text.filterNot { it.isWhitespace() }
+        if (valid(compact)) return compact
+        return ""
+    }
+
+    private fun isPlausibleMusicUserToken(token: String): Boolean =
+        normalizedAppleMusicUserToken(token).isNotEmpty()
+
+    private fun authTokenShape(token: String): String {
+        if (token.isBlank()) return "missing"
+        val valid = isPlausibleMusicUserToken(token)
+        val padding = token.length - token.trimEnd('=').length
+        return "len=${token.length} valid=$valid padding=$padding"
+    }
+
+    /**
+     * Captures the Music User Token as soon as Apple's authorization page exposes it.
+     *
+     * MusicKit normally hands the token back to the opener page with postMessage. That
+     * hand-off is fragile inside Android WebView (popups have a separate WebView and
+     * renderer), so also read the token from the authorization URL, the fallback
+     * sessionStorage entry, and Apple's getMusicUserToken response. The final popup
+     * callback navigates to the appassets referrer URL with `#<base64 JSON>`.
+     */
+    private fun tryCompleteAppleMusicAuthFromUrl(uri: Uri, source: String): Boolean {
+        if (!isAppleAuthDomain(uri) && !isAppleAuthHost(uri)) return false
+        val rawToken = extractAppleMusicTokenFromUrl(uri) ?: return false
+        val token = normalizedAppleMusicUserToken(rawToken)
+        if (token.isEmpty()) return false
+        AppleDrmLog.i(
+            "auth token captured source=$source host=${uri.host.orEmpty()} " +
+                "shape=${authTokenShape(token)}",
+        )
+        Handler(Looper.getMainLooper()).post {
+            finishAppleMusicAuthorization(token, null)
+        }
+        return true
+    }
+
+    private fun extractAppleMusicTokenFromUrl(uri: Uri): String? {
+        val encodedQuery = uri.encodedQuery
+        if (!encodedQuery.isNullOrEmpty()) {
+            val direct = extractRawQueryParameter(encodedQuery, "musicUserToken")
+            if (isPlausibleMusicUserToken(direct.orEmpty())) return direct!!.trim()
+            val ap = extractRawQueryParameter(encodedQuery, "ap")
+            val fromAp = ap?.let {
+                decodeAppleMusicTokenData(decodeTokenComponent(it))
+            }
+            if (!fromAp.isNullOrBlank()) return fromAp
+        }
+        val encodedFragment = uri.encodedFragment
+        if (!encodedFragment.isNullOrEmpty()) {
+            val fromFragmentQuery =
+                extractRawQueryParameter(encodedFragment, "musicUserToken")
+            if (isPlausibleMusicUserToken(fromFragmentQuery.orEmpty())) {
+                return fromFragmentQuery!!.trim()
+            }
+            val apFragment = extractRawQueryParameter(encodedFragment, "ap")
+            val fromFragmentAp = apFragment?.let {
+                decodeAppleMusicTokenData(decodeTokenComponent(it))
+            }
+            if (!fromFragmentAp.isNullOrBlank()) return fromFragmentAp
+            var candidate = encodedFragment
+            val queryIndex = candidate.indexOf('?')
+            if (queryIndex >= 0) candidate = candidate.substring(0, queryIndex)
+            candidate = decodeTokenComponent(candidate).trim()
+            if (candidate.startsWith("?")) candidate = candidate.removePrefix("?")
+            if (candidate.startsWith("ap=")) candidate = candidate.removePrefix("ap=")
+            if (candidate.isNotEmpty()) {
+                val token = decodeAppleMusicTokenData(candidate)
+                if (!token.isNullOrBlank()) return token
+            }
+        }
+        return null
+    }
+
+    /** Preserve base64 literal `+` instead of treating it as a decoded space. */
+    private fun decodeTokenComponent(value: String): String =
+        Uri.decode(value.replace("+", "%2B"))
+
+    private fun extractRawQueryParameter(encoded: String, name: String): String? {
+        for (part in encoded.split("&")) {
+            val separator = part.indexOf('=')
+            val rawKey = if (separator >= 0) part.substring(0, separator) else part
+            if (decodeTokenComponent(rawKey) == name) {
+                val rawValue = if (separator >= 0) part.substring(separator + 1) else ""
+                return decodeTokenComponent(rawValue)
+            }
+        }
+        return null
+    }
+
+    private fun decodeAppleMusicTokenData(encoded: String): String? {
+        val candidate = encoded.trim()
+        if (candidate.length < 16) return null
+        val allowed = candidate.all { ch ->
+            ch.isLetterOrDigit() ||
+                ch == '+' ||
+                ch == '/' ||
+                ch == '=' ||
+                ch == '_' ||
+                ch == '-'
+        }
+        if (!allowed) return null
+        val bytes = runCatching {
+            android.util.Base64.decode(candidate, android.util.Base64.DEFAULT)
+        }.recoverCatching {
+            android.util.Base64.decode(candidate, android.util.Base64.URL_SAFE)
+        }.getOrNull() ?: return null
+        val json = runCatching {
+            org.json.JSONObject(String(bytes, Charsets.UTF_8))
+        }.getOrNull() ?: return null
+        if (!json.has("itre") && !json.has("cid")) return null
+        val token = json.optString("musicUserToken").trim()
+        if (!isPlausibleMusicUserToken(token)) return null
+        return token
+    }
+
+    private fun injectAppleMusicTokenCapture(webView: WebView) {
+        val nonce = appleMusicAuthNonce
+        if (nonce.isEmpty()) return
+        val nonceLiteral = org.json.JSONObject.quote(nonce)
+        val script = """
+            (function () {
+              try {
+                var nonce = $nonceLiteral;
+                function validToken(token) {
+                  if (typeof token !== "string") return "";
+                  var value = token.trim();
+                  if (value.length < 16 || value.length > 20000) return "";
+                  if (/^[A-Za-z0-9+/=_.-]+$/.test(value)) return value;
+                  if (value.indexOf("%") >= 0) {
+                    try {
+                      var decoded = decodeURIComponent(value).trim();
+                      if (decoded.length >= 16 && decoded.length <= 20000 &&
+                          /^[A-Za-z0-9+/=_.-]+$/.test(decoded)) return decoded;
+                    } catch (_) {}
+                  }
+                  var spaced = value.replace(/ /g, "+");
+                  if (spaced.length >= 16 && spaced.length <= 20000 &&
+                      /^[A-Za-z0-9+/=_.-]+$/.test(spaced)) return spaced;
+                  return "";
+                }
+                function reportToken(token, source) {
+                  var value = validToken(token);
+                  if (!value || window.__ns3AppleTokenReported) return;
+                  try {
+                    if (window.Ns3AppleMusicAuth) {
+                      if (window.Ns3AppleMusicAuth.completeWithSource) {
+                        window.Ns3AppleMusicAuth.completeWithSource(
+                          value,
+                          nonce,
+                          String(source || "js")
+                        );
+                      } else if (window.Ns3AppleMusicAuth.complete) {
+                        window.Ns3AppleMusicAuth.complete(value, nonce);
+                      }
+                      window.__ns3AppleTokenReported = true;
+                    }
+                  } catch (_) {}
+                }
+                function queryValue(query, name) {
+                  if (!query) return "";
+                  var parts = String(query).split("&");
+                  for (var i = 0; i < parts.length; i++) {
+                    var part = parts[i];
+                    var eq = part.indexOf("=");
+                    var key = eq >= 0 ? part.slice(0, eq) : part;
+                    var value = eq >= 0 ? part.slice(eq + 1) : "";
+                    try { key = decodeURIComponent(key); } catch (_) {}
+                    if (key === name) {
+                      try { return decodeURIComponent(value); } catch (_) { return value; }
+                    }
+                  }
+                  return "";
+                }
+                function tokenFromBase64(value) {
+                  if (!value) return "";
+                  try {
+                    var parsed = JSON.parse(atob(String(value)));
+                    if (!parsed || typeof parsed !== "object") return "";
+                    if (!("itre" in parsed || "cid" in parsed)) return "";
+                    return validToken(parsed.musicUserToken);
+                  } catch (_) {
+                    return "";
+                  }
+                }
+                function tokenFromLocation() {
+                  try {
+                    var href = String(window.location.href || "");
+                    var noHash = href.split("#")[0];
+                    var q = noHash.indexOf("?");
+                    if (q >= 0) {
+                      var query = noHash.slice(q + 1);
+                      var fromQuery = validToken(queryValue(query, "musicUserToken"));
+                      if (fromQuery) {
+                        return { token: fromQuery, source: "location-query" };
+                      }
+                      var fromQueryAp = tokenFromBase64(queryValue(query, "ap"));
+                      if (fromQueryAp) {
+                        return { token: fromQueryAp, source: "location-query-ap" };
+                      }
+                    }
+                    var h = href.indexOf("#");
+                    if (h >= 0) {
+                      var fragment = href.slice(h + 1);
+                      var fromFragment = validToken(
+                        queryValue(fragment, "musicUserToken")
+                      );
+                      if (fromFragment) {
+                        return { token: fromFragment, source: "location-fragment-query" };
+                      }
+                      var fragmentAp = tokenFromBase64(queryValue(fragment, "ap"));
+                      if (fragmentAp) {
+                        return { token: fragmentAp, source: "location-fragment-ap" };
+                      }
+                      try { fragment = decodeURIComponent(fragment); } catch (_) {}
+                      if (fragment.indexOf("ap=") === 0) fragment = fragment.slice(3);
+                      var fromBase64 = tokenFromBase64(fragment);
+                      if (fromBase64) {
+                        return { token: fromBase64, source: "location-fragment-base64" };
+                      }
+                    }
+                  } catch (_) {}
+                  return null;
+                }
+                function checkStorage() {
+                  try {
+                    var value = window.sessionStorage.getItem("ap");
+                    if (value) {
+                      var token = tokenFromBase64(value);
+                      if (token) reportToken(token, "storage-ap");
+                    }
+                  } catch (_) {}
+                }
+                var initial = tokenFromLocation();
+                if (initial) reportToken(initial.token, initial.source);
+                checkStorage();
+                if (window.__ns3AppleCaptureInstalled) return;
+                window.__ns3AppleCaptureInstalled = true;
+                try {
+                  var originalSetItem = Storage.prototype.setItem;
+                  Storage.prototype.setItem = function (key, value) {
+                    originalSetItem.apply(this, arguments);
+                    try {
+                      if (String(key) === "ap") {
+                        var token = tokenFromBase64(value);
+                        if (token) reportToken(token, "storage-set-ap");
+                      }
+                    } catch (_) {}
+                  };
+                } catch (_) {}
+                try {
+                  if (typeof window.fetch === "function") {
+                    var originalFetch = window.fetch;
+                    window.fetch = function (input, init) {
+                      var url = "";
+                      try {
+                        url = typeof input === "string"
+                          ? input
+                          : (input && input.url ? input.url : "");
+                      } catch (_) {}
+                      var promise = originalFetch.apply(this, arguments);
+                      if (url && url.indexOf("getMusicUserToken") >= 0) {
+                        try {
+                          promise.then(function (response) {
+                            try {
+                              response.clone().json().then(function (data) {
+                                try {
+                                  var token = validToken(
+                                    data && data.musicUserToken
+                                  );
+                                  if (token) {
+                                    reportToken(token, "getMusicUserToken");
+                                  }
+                                } catch (_) {}
+                              }).catch(function () {});
+                            } catch (_) {}
+                          }).catch(function () {});
+                        } catch (_) {}
+                      }
+                      return promise;
+                    };
+                  }
+                } catch (_) {}
+                try {
+                  window.setInterval(function () {
+                    var current = tokenFromLocation();
+                    if (current) reportToken(current.token, current.source);
+                    checkStorage();
+                  }, 250);
+                } catch (_) {}
+              } catch (_) {}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(script, null)
     }
 
     private fun isAppleAuthHost(uri: Uri): Boolean =
@@ -706,6 +1093,117 @@ class MainActivity : AudioServiceActivity() {
                 let scriptLoading = false;
                 let scriptAttempts = 0;
                 const authNonce = $nonceLiteral;
+                function validToken(token) {
+                  if (typeof token !== "string") return "";
+                  const value = token.trim();
+                  if (value.length < 16 || value.length > 20000) return "";
+                  if (/^[A-Za-z0-9+/=_.-]+$/.test(value)) return value;
+                  if (value.indexOf("%") >= 0) {
+                    try {
+                      const decoded = decodeURIComponent(value).trim();
+                      if (decoded.length >= 16 && decoded.length <= 20000 &&
+                          /^[A-Za-z0-9+/=_.-]+$/.test(decoded)) return decoded;
+                    } catch (_) {}
+                  }
+                  const spaced = value.replace(/ /g, "+");
+                  if (spaced.length >= 16 && spaced.length <= 20000 &&
+                      /^[A-Za-z0-9+/=_.-]+$/.test(spaced)) return spaced;
+                  return "";
+                }
+                function messageToken(data) {
+                  try {
+                    if (typeof data === "string") {
+                      try {
+                        data = JSON.parse(data);
+                      } catch (_) {
+                        return "";
+                      }
+                    }
+                    if (!data || typeof data !== "object") return "";
+                    if (Array.isArray(data)) {
+                      for (let i = 0; i < data.length; i++) {
+                        const item = messageToken(data[i]);
+                        if (item) return item;
+                      }
+                      return "";
+                    }
+                    if (typeof data.userToken === "string") {
+                      const direct = validToken(data.userToken);
+                      if (direct) return direct;
+                    }
+                    if (data.params) {
+                      const fromParams = messageToken(data.params);
+                      if (fromParams) return fromParams;
+                    }
+                    if (typeof data.result === "string") {
+                      const fromString = validToken(data.result);
+                      if (fromString) return fromString;
+                    }
+                    if (data.result) {
+                      const fromResult = messageToken(data.result);
+                      if (fromResult) return fromResult;
+                    }
+                  } catch (_) {}
+                  return "";
+                }
+                window.addEventListener("message", function (event) {
+                  try {
+                    const origin = String((event && event.origin) || "");
+                    if (!/^https:\/\/([a-z0-9-]+\.)*apple\.com$/i.test(origin)) return;
+                    const token = messageToken(event.data);
+                    if (!token || connected || !window.Ns3AppleMusicAuth) return;
+                    connected = true;
+                    try {
+                      window.localStorage.clear();
+                      window.sessionStorage.clear();
+                    } catch (_) {}
+                    showStatus("Connected. Returning to ns3…");
+                    if (window.Ns3AppleMusicAuth.completeWithSource) {
+                      window.Ns3AppleMusicAuth.completeWithSource(
+                        token,
+                        authNonce,
+                        "opener-message"
+                      );
+                    } else {
+                      window.Ns3AppleMusicAuth.complete(token, authNonce);
+                    }
+                    if (event.stopImmediatePropagation) event.stopImmediatePropagation();
+                  } catch (_) {}
+                }, false);
+                try {
+                  if (typeof window.fetch === "function") {
+                    const originalFetch = window.fetch.bind(window);
+                    window.fetch = function (input, init) {
+                      try {
+                        const url = typeof input === "string"
+                          ? input
+                          : (input && input.url ? String(input.url) : "");
+                        if (url.indexOf("api.music.apple.com/v1/me/storefront") >= 0) {
+                          // Developer tokens scraped from the Apple Music web
+                          // app are restricted to apple.com origins, so the
+                          // WebView's appassets origin is refused here. The app
+                          // only needs the Music User Token, not MusicKit's
+                          // storefront lookup, so satisfy that check locally.
+                          const payload = {
+                            data: [{
+                              id: "us",
+                              type: "storefronts",
+                              attributes: { name: "United States" }
+                            }]
+                          };
+                          return Promise.resolve({
+                            ok: true,
+                            status: 200,
+                            statusText: "OK",
+                            json: function () { return Promise.resolve(payload); },
+                            text: function () { return Promise.resolve(JSON.stringify(payload)); }
+                          });
+                        }
+                      } catch (_) {}
+                      return originalFetch(input, init);
+                    };
+                  }
+                } catch (_) {}
                 function showStatus(text) {
                   const status = document.getElementById("status");
                   if (status) status.textContent = text;
@@ -790,6 +1288,7 @@ class MainActivity : AudioServiceActivity() {
                   showStatus("Waiting for Apple Music authorization…");
                   try {
                     const result = await musicKit.authorize();
+                    if (connected) return;
                     const userToken =
                       typeof result === "string" && result.length > 0
                         ? result
@@ -803,9 +1302,26 @@ class MainActivity : AudioServiceActivity() {
                     showStatus("Connected. Returning to ns3…");
                     window.Ns3AppleMusicAuth.complete(userToken, authNonce);
                     connected = true;
-                  } catch (_) {
+                  } catch (error) {
                     setButton("Try again", false);
-                    showStatus("Authorization did not complete. You can try again.");
+                    var detail = "";
+                    if (error === 0) {
+                      detail = "The sign-in window closed before approval finished.";
+                    } else if (error === 1) {
+                      detail = "Apple Music authorization was declined.";
+                    } else if (error === -1) {
+                      detail = "Apple Music authorization is unavailable right now.";
+                    } else if (error && error.name) {
+                      detail = String(error.name) + (error.message ? ": " + String(error.message) : "");
+                    } else if (error && error.message) {
+                      detail = String(error.message);
+                    } else if (typeof error === "string" && error.length > 0) {
+                      detail = error;
+                    }
+                    if (detail.length > 160) detail = detail.slice(0, 160);
+                    showStatus(detail
+                      ? "Authorization did not complete. " + detail + " You can try again."
+                      : "Authorization did not complete. You can try again.");
                   }
                 }
                 document.addEventListener("musickitloaded", initializeMusicKit);
@@ -821,10 +1337,27 @@ class MainActivity : AudioServiceActivity() {
     private inner class AppleMusicAuthBridge(private val nonce: String) {
         @JavascriptInterface
         fun complete(userToken: String?, nonce: String?) {
+            completeWithSource(userToken, nonce, "js-bridge")
+        }
+
+        @JavascriptInterface
+        fun completeWithSource(userToken: String?, nonce: String?, source: String?) {
             if (nonce != appleMusicAuthNonce || nonce != this.nonce) return
-            if (!userToken.isNullOrBlank()) {
-                finishAppleMusicAuthorization(userToken, null)
+            val token = normalizedAppleMusicUserToken(userToken)
+            if (token.isEmpty()) {
+                AppleDrmLog.w(
+                    "auth bridge rejected token shape=" +
+                        authTokenShape(userToken?.trim().orEmpty()),
+                )
+                return
             }
+            val cleanSource = source?.trim()
+                ?.takeIf { it.isNotEmpty() && it.length <= 48 }
+                ?: "js-bridge"
+            AppleDrmLog.i(
+                "auth token captured source=$cleanSource shape=${authTokenShape(token)}",
+            )
+            finishAppleMusicAuthorization(token, null)
         }
     }
 

@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import '../backend.dart';
 import '../models.dart';
 import '../paths.dart';
+import 'apple_music_auth.dart';
 import 'app_log.dart';
 import 'library_store.dart';
 import 'provider_guard.dart';
@@ -141,6 +142,9 @@ class MetadataService {
     bool allowCache = true,
   }) async {
     if (track.id.isEmpty || track.id.startsWith('local:')) return track;
+    // Apple Music is online-only; never run background metadata API calls or
+    // persist enrichment for its tracks.
+    if (isOnlineOnlySource(track.source)) return track;
     final backend = _backend;
     if (backend == null) return track;
 
@@ -159,7 +163,8 @@ class MetadataService {
 
     final epoch = _cacheEpoch;
     late final Future<Track> future;
-    future = _enrichRemote(backend, track, key, epoch).catchError((Object error) {
+    future =
+        _enrichRemote(backend, track, key, epoch).catchError((Object error) {
       AppLog.instance.debug(
         'metadata',
         'enrichment failed for ${track.id}: $error',
@@ -207,8 +212,12 @@ class MetadataService {
           .providerCandidatesFor('metadata_provider', source: null)
           .where((name) => name != source)
           .toList(growable: false);
+      final sharedApple = AppleMusicAuthService.hasSharedOwnerSession;
       for (final provider in candidates) {
         if (!_needsRichFill(result)) break;
+        if (provider == kAppleMusicSource && sharedApple) {
+          continue;
+        }
         final info = backend.extensionInfo(provider);
         if (info == null || !info.enabled || !info.loaded) continue;
         try {
@@ -500,7 +509,8 @@ class MetadataService {
     return out;
   }
 
-  static final RegExp _metaNonAlphaNumRe = RegExp(r'[^\p{L}\p{N}]+', unicode: true);
+  static final RegExp _metaNonAlphaNumRe =
+      RegExp(r'[^\p{L}\p{N}]+', unicode: true);
 
   static String _normalizeTitle(String value) => value
       .toLowerCase()
@@ -521,8 +531,7 @@ class MetadataService {
       .toSet();
 
   static bool _matches(Track base, Track candidate) {
-    final aIsrc =
-        base.isrc.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]'), '');
+    final aIsrc = base.isrc.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]'), '');
     final bIsrc =
         candidate.isrc.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]'), '');
     if (aIsrc.isNotEmpty && bIsrc.isNotEmpty) {
@@ -577,8 +586,7 @@ class MetadataService {
       value.replaceAll(r'\', r'\\').replaceAll('"', r'\"').trim();
 
   Future<Track?> _lookupMusicBrainz(Track track) async {
-    final isrc =
-        track.isrc.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]'), '');
+    final isrc = track.isrc.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]'), '');
     final name = _escapeLucene(track.name);
     final artists = _escapeLucene(track.artists);
     final String query;

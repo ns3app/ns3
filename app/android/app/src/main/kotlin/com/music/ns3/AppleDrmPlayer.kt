@@ -17,7 +17,8 @@ import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DataSpec
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.drm.DefaultDrmSessionManager
 import androidx.media3.exoplayer.drm.DrmSessionManager
@@ -25,10 +26,17 @@ import androidx.media3.exoplayer.drm.DrmSessionManagerProvider
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.ConcatenatingMediaSource2
 import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import io.flutter.plugin.common.MethodChannel
+import java.io.ByteArrayInputStream
 import java.io.IOException
+import java.io.InputStream
+import java.net.HttpURLConnection
 import java.net.URI
+import java.util.Locale
 import java.util.UUID
+import java.util.zip.GZIPInputStream
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -64,6 +72,16 @@ internal class AppleDrmPlayer(
                 .build(),
             /* handleAudioFocus = */ true,
         )
+        .setLoadControl(
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(
+                    /* minBufferMs = */ 15_000,
+                    /* maxBufferMs = */ 60_000,
+                    /* bufferForPlaybackMs = */ 600,
+                    /* bufferForPlaybackAfterRebufferMs = */ 1_500,
+                )
+                .build(),
+        )
         .setHandleAudioBecomingNoisy(true)
         .setWakeMode(C.WAKE_MODE_NETWORK)
         .build()
@@ -74,6 +92,7 @@ internal class AppleDrmPlayer(
     private val managerLock = Any()
     private val activeDrmManagers = LinkedHashMap<String, DefaultDrmSessionManager>()
     private var loaded = false
+    private var activeAdamId = ""
     private var completedEmitted = false
     private var progressRunning = false
     private var released = false
@@ -115,6 +134,20 @@ internal class AppleDrmPlayer(
         }
         val licenseServerUrl = stringArg(args, "licenseServerUrl", "license_server_url").trim()
         val psshArg = stringArg(args, "pssh").trim()
+        val mediaUrlArg = stringArg(
+            args,
+            "mediaUrl",
+            "media_url",
+            "hlsMediaUrl",
+            "hls_media_url",
+        ).trim()
+        val mediaPlaylistArg = stringArg(
+            args,
+            "mediaPlaylist",
+            "media_playlist",
+            "hlsMediaPlaylist",
+            "hls_media_playlist",
+        )
         val adamIdArg = stringArg(args, "adamId", "adam_id").trim()
         val keyProperties = stringMap(args["keyRequestProperties"] ?: args["key_request_properties"])
         val headers = stringMap(args["headers"])
@@ -141,6 +174,8 @@ internal class AppleDrmPlayer(
                     masterUrl = masterUrl,
                     licenseServerUrl = licenseServerUrl,
                     psshArg = psshArg,
+                    mediaUrlArg = mediaUrlArg,
+                    mediaPlaylistArg = mediaPlaylistArg,
                     adamIdArg = adamIdArg,
                     keyProperties = keyProperties,
                     headers = headers,
@@ -166,7 +201,11 @@ internal class AppleDrmPlayer(
                     } catch (error: Throwable) {
                         AppleDrmLog.w("apply load failed: ${error.firstLine()}")
                         resetPlaybackState()
-                        result.error("load_failed", safeErrorMessage(error), null)
+                        result.error(
+                            "load_failed",
+                            safeErrorMessage(error),
+                            null,
+                        )
                     }
                 }
             } catch (error: Throwable) {
@@ -175,7 +214,11 @@ internal class AppleDrmPlayer(
                     pendingLoadResult = null
                     preparing = false
                     AppleDrmLog.w("prepare load failed: ${error.firstLine()}")
-                    result.error("load_failed", safeErrorMessage(error), null)
+                    result.error(
+                        "load_failed",
+                        safeErrorMessage(error),
+                        null,
+                    )
                 }
             }
         }
@@ -186,6 +229,8 @@ internal class AppleDrmPlayer(
         masterUrl: String,
         licenseServerUrl: String,
         psshArg: String,
+        mediaUrlArg: String,
+        mediaPlaylistArg: String,
         adamIdArg: String,
         keyProperties: Map<String, String>,
         headers: Map<String, String>,
@@ -203,43 +248,66 @@ internal class AppleDrmPlayer(
         if (!hasHeader(fetchHeaders, "User-Agent")) {
             fetchHeaders["User-Agent"] = AppleDrmCallback.APPLE_WEB_UA
         }
-        val masterResponse = AppleHttp.getText(masterUrl, fetchHeaders)
-        if (masterResponse.code !in 200..299) {
-            throw IOException("HLS master HTTP ${masterResponse.code}")
-        }
-        ensureGeneration(generation)
-        val masterText = String(masterResponse.body, Charsets.UTF_8)
-        val variants = AppleHlsManifest.variants(masterText).sortedBy {
-            AppleHlsManifest.AUDIO_GROUPS.indexOf(it.group)
-        }
-        if (variants.isEmpty()) {
-            throw IOException("No supported Apple HLS audio variants")
-        }
-        val masterUri = runCatching { URI(masterUrl) }.getOrNull()
-            ?: throw IOException("Invalid Apple HLS master URL")
+        AppleHostPolicy.requireAllowed(masterUrl)
         var chosenMedia: String? = null
         var chosenPlaylistUrl = ""
         var chosenPssh = ""
         var chosenGroup = ""
         var chosenBitrate = 0
-        for (variant in variants) {
+
+        // Extension 1.1.3+ already fetched and validated the selected media
+        // playlist while resolving the Widevine PSSH. Reuse that in-memory
+        // playlist when its Apple URL is valid so playback avoids downloading
+        // master + media playlists a second time.
+        if (mediaUrlArg.isNotBlank() &&
+            mediaPlaylistArg.isNotBlank() &&
+            mediaPlaylistArg.length <= 1_000_000 &&
+            runCatching { AppleHostPolicy.requireAllowed(mediaUrlArg) }.isSuccess &&
+            mediaPlaylistArg.contains("#EXTM3U")
+        ) {
+            val pssh = AppleHlsManifest.widevinePssh(mediaPlaylistArg)
+            if (!pssh.isNullOrBlank()) {
+                chosenMedia = mediaPlaylistArg
+                chosenPlaylistUrl = mediaUrlArg
+                chosenPssh = pssh
+                chosenGroup = "prefetched"
+            }
+        }
+
+        if (chosenMedia == null) {
+            val masterResponse = AppleHttp.getText(masterUrl, fetchHeaders)
+            if (masterResponse.code !in 200..299) {
+                throw IOException("HLS master HTTP ${masterResponse.code}")
+            }
             ensureGeneration(generation)
-            val playlistUrl = runCatching {
-                masterUri.resolve(variant.uri).toString()
-            }.getOrNull() ?: continue
-            val mediaResponse = runCatching {
-                AppleHttp.getText(playlistUrl, fetchHeaders)
-            }.getOrNull() ?: continue
-            if (mediaResponse.code !in 200..299) continue
-            val mediaText = String(mediaResponse.body, Charsets.UTF_8)
-            val pssh = AppleHlsManifest.widevinePssh(mediaText)
-            if (pssh.isNullOrBlank()) continue
-            chosenMedia = mediaText
-            chosenPlaylistUrl = playlistUrl
-            chosenPssh = pssh
-            chosenGroup = variant.group
-            chosenBitrate = variant.bitrateKbps
-            break
+            val masterText = String(masterResponse.body, Charsets.UTF_8)
+            val variants = AppleHlsManifest.variants(masterText).sortedBy {
+                AppleHlsManifest.AUDIO_GROUPS.indexOf(it.group)
+            }
+            if (variants.isEmpty()) {
+                throw IOException("No supported Apple HLS audio variants")
+            }
+            val masterUri = runCatching { URI(masterUrl) }.getOrNull()
+                ?: throw IOException("Invalid Apple HLS master URL")
+            for (variant in variants) {
+                ensureGeneration(generation)
+                val playlistUrl = runCatching {
+                    masterUri.resolve(variant.uri).toString()
+                }.getOrNull() ?: continue
+                val mediaResponse = runCatching {
+                    AppleHttp.getText(playlistUrl, fetchHeaders)
+                }.getOrNull() ?: continue
+                if (mediaResponse.code !in 200..299) continue
+                val mediaText = String(mediaResponse.body, Charsets.UTF_8)
+                val pssh = AppleHlsManifest.widevinePssh(mediaText)
+                if (pssh.isNullOrBlank()) continue
+                chosenMedia = mediaText
+                chosenPlaylistUrl = playlistUrl
+                chosenPssh = pssh
+                chosenGroup = variant.group
+                chosenBitrate = variant.bitrateKbps
+                break
+            }
         }
         val mediaBody = chosenMedia
             ?: throw IOException("No Widevine PSSH found in Apple HLS variants")
@@ -356,13 +424,12 @@ internal class AppleDrmPlayer(
 
     private fun applyPrepared(prepared: PreparedLoad) {
         releaseDrmManagers()
-        val upstreamFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent(AppleDrmCallback.APPLE_WEB_UA)
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(30_000)
-            .setAllowCrossProtocolRedirects(true)
-            .setDefaultRequestProperties(upstreamHeaders(prepared.headers))
+        val safeUpstreamHeaders = upstreamHeaders(prepared.headers)
+        val upstreamFactory = DataSource.Factory {
+            AppleHttpDataSource(safeUpstreamHeaders)
+        }
         val dataSourceFactory = AppleVirtualDataSourceFactory(prepared.files, upstreamFactory)
+        val loadErrorPolicy = AppleDrmLoadErrorHandlingPolicy()
         val drmProvider = DrmSessionManagerProvider { mediaItem ->
             val configuration = mediaItem.localConfiguration?.drmConfiguration
             if (configuration == null || configuration.scheme != C.WIDEVINE_UUID) {
@@ -383,6 +450,7 @@ internal class AppleDrmPlayer(
                 )
                 val manager = DefaultDrmSessionManager.Builder()
                     .setMultiSession(true)
+                    .setLoadErrorHandlingPolicy(loadErrorPolicy)
                     .setUuidAndExoMediaDrmProvider(
                         C.WIDEVINE_UUID,
                         WidevineMediaDrm.PROVIDER,
@@ -401,6 +469,7 @@ internal class AppleDrmPlayer(
         }
         val hlsFactory = HlsMediaSource.Factory(dataSourceFactory)
             .setDrmSessionManagerProvider(drmProvider)
+            .setLoadErrorHandlingPolicy(loadErrorPolicy)
 
         val metadataBuilder = MediaMetadata.Builder()
             .setTitle(prepared.title)
@@ -447,6 +516,7 @@ internal class AppleDrmPlayer(
         }
 
         loaded = true
+        activeAdamId = prepared.adamId
         completedEmitted = false
         player.setMediaSource(mediaSource, prepared.positionMs)
         player.setVolume(prepared.volume)
@@ -522,13 +592,14 @@ internal class AppleDrmPlayer(
     }
 
     private fun resetPlaybackState() {
+        loaded = false
+        activeAdamId = ""
+        completedEmitted = false
         mainHandler.removeCallbacks(progressRunnable)
         progressRunning = false
         runCatching { player.stop() }
         runCatching { player.clearMediaItems() }
         runCatching { player.playWhenReady = false }
-        loaded = false
-        completedEmitted = false
         releaseDrmManagers()
     }
 
@@ -651,23 +722,33 @@ internal class AppleDrmPlayer(
     }
 
     override fun onPlayerError(error: PlaybackException) {
-        if (released) return
+        // Ignore late errors from a source that was already stopped/replaced.
+        if (released || !loaded) return
         loaded = false
         mainHandler.removeCallbacks(progressRunnable)
         progressRunning = false
         val detail = errorDetail(error)
-        val message = buildString {
-            append(error.errorCodeName)
-            if (detail.isNotBlank()) append(": ").append(detail)
-        }.take(320)
-        AppleDrmLog.w("playback error code=${error.errorCode} ${error.errorCodeName}")
-        emit(
-            mapOf(
-                "event" to "error",
-                "message" to message,
-                "errorCode" to error.errorCode,
-            ),
+        val regionUnavailable = error.isAppleRegionUnavailable()
+        val message = when {
+            regionUnavailable -> "Track not available in your region"
+            else -> buildString {
+                append(error.errorCodeName)
+                if (detail.isNotBlank()) append(": ").append(detail)
+            }.take(320)
+        }
+        AppleDrmLog.w(
+            "playback error code=${error.errorCode} ${error.errorCodeName} " +
+                "regionUnavailable=$regionUnavailable",
         )
+        val payload = LinkedHashMap<String, Any?>()
+        payload["event"] = "error"
+        payload["message"] = message
+        payload["errorCode"] = error.errorCode
+        payload["adamId"] = activeAdamId
+        if (regionUnavailable) {
+            payload["kind"] = "region_unavailable"
+        }
+        emit(payload)
         emitState()
     }
 
@@ -687,6 +768,7 @@ internal class AppleDrmPlayer(
             val lower = it.lowercase()
             lower.contains("apple license refused") ||
                 lower.contains("session has ended") ||
+                lower.contains("session is unavailable") ||
                 lower.contains("sign in again") ||
                 lower.contains("2002") ||
                 lower.contains("media-user-token") ||
@@ -717,6 +799,8 @@ internal class AppleDrmPlayer(
         val out = LinkedHashMap<String, String>()
         for ((key, value) in headers) {
             if (key.isBlank() || value.isBlank()) continue
+            if (!AppleHostPolicy.isSafeUpstreamHeader(key)) continue
+            // AppleHttpDataSource supplies its own user agent.
             if (key.equals("User-Agent", ignoreCase = true)) continue
             out[key] = value
         }
@@ -726,9 +810,10 @@ internal class AppleDrmPlayer(
     private fun hasHeader(headers: Map<String, String>, name: String): Boolean =
         headers.keys.any { it.equals(name, ignoreCase = true) }
 
-    private fun safeErrorMessage(error: Throwable): String =
-        (error.message ?: error.javaClass.simpleName)
+    private fun safeErrorMessage(error: Throwable): String {
+        return (error.message ?: error.javaClass.simpleName)
             .lineSequence().firstOrNull().orEmpty().take(200)
+    }
 
     private fun stringArg(args: Map<String, Any?>, vararg keys: String): String {
         for (key in keys) {
@@ -826,6 +911,20 @@ internal class AppleDrmPlayer(
     }
 }
 
+/**
+ * Stops Media3 from retrying permanent Apple license refusals (region/rights
+ * unavailability). Other transient errors keep the default retry behavior.
+ */
+@androidx.annotation.OptIn(UnstableApi::class)
+internal class AppleDrmLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy() {
+    override fun getRetryDelayMsFor(
+        loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo,
+    ): Long {
+        if (loadErrorInfo.exception.isAppleRegionUnavailable()) return C.TIME_UNSET
+        return super.getRetryDelayMsFor(loadErrorInfo)
+    }
+}
+
 @androidx.annotation.OptIn(UnstableApi::class)
 internal class AppleVirtualDataSourceFactory(
     private val files: Map<String, ByteArray>,
@@ -833,6 +932,267 @@ internal class AppleVirtualDataSourceFactory(
 ) : DataSource.Factory {
     override fun createDataSource(): DataSource =
         AppleVirtualDataSource(files, upstreamFactory.createDataSource())
+}
+
+/**
+ * Minimal Apple-only HTTP DataSource for HLS media segments.
+ *
+ * Unlike Media3's DefaultHttpDataSource, redirects are followed manually:
+ * every hop must stay HTTPS on an Apple-owned host, at most five redirects
+ * are allowed, and only non-sensitive headers are ever attached.
+ */
+@androidx.annotation.OptIn(UnstableApi::class)
+internal class AppleHttpDataSource(
+    private val defaultHeaders: Map<String, String>,
+) : BaseDataSource(/* isNetwork = */ true) {
+    private var dataSpec: DataSpec? = null
+    private var connection: HttpURLConnection? = null
+    private var inputStream: InputStream? = null
+    private var currentUri: Uri = Uri.EMPTY
+    private var responseHeaders: Map<String, List<String>> = emptyMap()
+    private var bytesRemaining: Long = C.LENGTH_UNSET.toLong()
+    private var opened = false
+
+    override fun getUri(): Uri = currentUri
+
+    override fun getResponseHeaders(): Map<String, List<String>> = responseHeaders
+
+    override fun open(dataSpec: DataSpec): Long {
+        this.dataSpec = dataSpec
+        transferInitializing(dataSpec)
+        val headers = LinkedHashMap<String, String>()
+        for ((key, value) in defaultHeaders) {
+            if (key.isBlank() || value.isBlank()) continue
+            if (!AppleHostPolicy.isSafeUpstreamHeader(key)) continue
+            headers[key] = value
+        }
+        for ((key, value) in dataSpec.httpRequestHeaders) {
+            if (key.isBlank() || value.isBlank()) continue
+            if (!AppleHostPolicy.isSafeUpstreamHeader(key)) continue
+            headers[key] = value
+        }
+        if (!headers.keys.any { it.equals("User-Agent", ignoreCase = true) }) {
+            headers["User-Agent"] = AppleDrmCallback.APPLE_WEB_UA
+        }
+
+        var current = AppleHostPolicy.requireAllowed(dataSpec.uri.toString())
+        var redirects = 0
+        val initialOrigin = originKey(current)
+        val range = rangeHeaderValue(dataSpec)
+        while (true) {
+            val validated = AppleHostPolicy.requireAllowed(current.toString())
+            val active = validated.toURL().openConnection() as HttpURLConnection
+            val redirectLocation: String?
+            val code: Int
+            try {
+                active.requestMethod = "GET"
+                active.instanceFollowRedirects = false
+                active.connectTimeout = 15_000
+                active.readTimeout = 30_000
+                active.setRequestProperty("Accept-Encoding", "identity")
+                for ((key, value) in headers) {
+                    if (key.isBlank() || value.isBlank()) continue
+                    runCatching { active.setRequestProperty(key, value) }
+                }
+                if (range != null) active.setRequestProperty("Range", range)
+                code = active.responseCode
+                redirectLocation = active.getHeaderField("Location")
+            } catch (error: IOException) {
+                runCatching { active.disconnect() }
+                throw HttpDataSource.HttpDataSourceException(
+                    error,
+                    dataSpec,
+                    HttpDataSource.HttpDataSourceException.TYPE_OPEN,
+                )
+            }
+            if (code in 300..399 && code != 304) {
+                val location = redirectLocation?.trim().orEmpty()
+                runCatching { active.disconnect() }
+                if (location.isEmpty()) {
+                    throw HttpDataSource.HttpDataSourceException(
+                        "Apple media redirect missing Location (HTTP $code)",
+                        dataSpec,
+                        HttpDataSource.HttpDataSourceException.TYPE_OPEN,
+                    )
+                }
+                if (redirects >= MAX_SEGMENT_REDIRECTS) {
+                    throw HttpDataSource.HttpDataSourceException(
+                        "Too many Apple media redirects",
+                        dataSpec,
+                        HttpDataSource.HttpDataSourceException.TYPE_OPEN,
+                    )
+                }
+                val next = runCatching { validated.resolve(location) }.getOrNull()
+                    ?: throw HttpDataSource.HttpDataSourceException(
+                        "Invalid Apple media redirect",
+                        dataSpec,
+                        HttpDataSource.HttpDataSourceException.TYPE_OPEN,
+                    )
+                AppleHostPolicy.requireAllowed(next.toString())
+                if (originKey(next) != initialOrigin) {
+                    val filtered = AppleHostPolicy.stripSensitiveHeaders(headers)
+                    headers.clear()
+                    headers.putAll(filtered)
+                }
+                current = next
+                redirects++
+                continue
+            }
+
+            val parsedHeaders = LinkedHashMap<String, List<String>>()
+            for ((key, values) in active.headerFields.orEmpty()) {
+                if (key == null) continue
+                parsedHeaders[key] = values ?: emptyList()
+            }
+            responseHeaders = parsedHeaders
+            currentUri = Uri.parse(validated.toString())
+            this.connection = active
+            if (code !in 200..299) {
+                val errorBody = try {
+                    active.errorStream?.use { stream ->
+                        val buffer = ByteArray(4096)
+                        var total = 0
+                        while (total < buffer.size) {
+                            val count = stream.read(buffer, total, buffer.size - total)
+                            if (count < 0) break
+                            total += count
+                        }
+                        buffer.copyOf(total)
+                    } ?: ByteArray(0)
+                } catch (_: IOException) {
+                    ByteArray(0)
+                }
+                runCatching { active.disconnect() }
+                this.connection = null
+                throw HttpDataSource.InvalidResponseCodeException(
+                    code,
+                    active.responseMessage.orEmpty(),
+                    null,
+                    responseHeaders,
+                    dataSpec,
+                    errorBody,
+                )
+            }
+
+            var stream: InputStream = active.inputStream ?: ByteArrayInputStream(ByteArray(0))
+            try {
+                val encoding = active.contentEncoding.orEmpty()
+                if (encoding.contains("gzip", ignoreCase = true)) {
+                    stream = GZIPInputStream(stream)
+                }
+                if (dataSpec.position > 0L && code == 200) {
+                    skipFully(stream, dataSpec.position)
+                }
+            } catch (error: IOException) {
+                runCatching { stream.close() }
+                runCatching { active.disconnect() }
+                this.connection = null
+                throw HttpDataSource.HttpDataSourceException(
+                    error,
+                    dataSpec,
+                    HttpDataSource.HttpDataSourceException.TYPE_OPEN,
+                )
+            }
+            inputStream = stream
+            bytesRemaining = if (dataSpec.length != C.LENGTH_UNSET.toLong() && dataSpec.length >= 0L) {
+                dataSpec.length
+            } else {
+                C.LENGTH_UNSET.toLong()
+            }
+            opened = true
+            transferStarted(dataSpec)
+            return bytesRemaining
+        }
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        if (bytesRemaining == 0L) return C.RESULT_END_OF_INPUT
+        val stream = inputStream ?: return C.RESULT_END_OF_INPUT
+        val toRead = if (bytesRemaining == C.LENGTH_UNSET.toLong()) {
+            length
+        } else {
+            minOf(length.toLong(), bytesRemaining).toInt()
+        }
+        if (toRead <= 0) return C.RESULT_END_OF_INPUT
+        val count = try {
+            stream.read(buffer, offset, toRead)
+        } catch (error: IOException) {
+            throw HttpDataSource.HttpDataSourceException(
+                error,
+                dataSpec ?: DataSpec(Uri.EMPTY),
+                HttpDataSource.HttpDataSourceException.TYPE_READ,
+            )
+        }
+        if (count == -1) return C.RESULT_END_OF_INPUT
+        if (bytesRemaining != C.LENGTH_UNSET.toLong()) bytesRemaining -= count
+        bytesTransferred(count)
+        return count
+    }
+
+    override fun close() {
+        val spec = dataSpec
+        dataSpec = null
+        val stream = inputStream
+        inputStream = null
+        val active = connection
+        connection = null
+        try {
+            stream?.close()
+        } catch (error: IOException) {
+            if (spec != null) {
+                throw HttpDataSource.HttpDataSourceException(
+                    error,
+                    spec,
+                    HttpDataSource.HttpDataSourceException.TYPE_CLOSE,
+                )
+            }
+        } finally {
+            runCatching { active?.disconnect() }
+            if (opened) {
+                opened = false
+                transferEnded()
+            }
+        }
+    }
+
+    private fun originKey(uri: URI): String {
+        val port = if (uri.port == -1) 443 else uri.port
+        return "${uri.scheme.orEmpty().lowercase(Locale.US)}://" +
+            "${uri.host.orEmpty().lowercase(Locale.US)}:$port"
+    }
+
+    private fun rangeHeaderValue(dataSpec: DataSpec): String? {
+        val position = dataSpec.position
+        val length = dataSpec.length
+        if (length == 0L) return null
+        if (position <= 0L && (length == C.LENGTH_UNSET.toLong() || length < 0L)) {
+            return null
+        }
+        return if (length == C.LENGTH_UNSET.toLong() || length < 0L) {
+            "bytes=$position-"
+        } else {
+            "bytes=$position-${position + length - 1}"
+        }
+    }
+
+    private fun skipFully(stream: InputStream, bytes: Long) {
+        var remaining = bytes
+        val scratch = ByteArray(16 * 1024)
+        while (remaining > 0L) {
+            val read = stream.read(
+                scratch,
+                0,
+                minOf(remaining, scratch.size.toLong()).toInt(),
+            )
+            if (read < 0) throw IOException("Unexpected end of Apple media stream")
+            remaining -= read
+        }
+    }
+
+    private companion object {
+        const val MAX_SEGMENT_REDIRECTS = 5
+    }
 }
 
 @androidx.annotation.OptIn(UnstableApi::class)
@@ -851,6 +1211,9 @@ internal class AppleVirtualDataSource(
         this.dataSpec = dataSpec
         val content = files[dataSpec.uri.toString()]
         if (content == null) {
+            // Real media segments must come from an HTTPS Apple host. Virtual
+            // in-memory playlist/init URLs never reach this branch.
+            AppleHostPolicy.requireAllowed(dataSpec.uri.toString())
             virtualContent = null
             virtualRemaining = 0L
             return upstream.open(dataSpec)

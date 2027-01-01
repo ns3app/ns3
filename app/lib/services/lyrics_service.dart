@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 
 import '../models.dart';
 import '../paths.dart' as paths;
+import 'apple_music_auth.dart';
 import 'app_log.dart';
 import 'lyric_models.dart';
 import 'lyrics_matching.dart';
@@ -374,8 +375,8 @@ class LyricsService {
     final existing = _inflight[key];
     if (existing != null) return existing;
     late final Future<SyncedLyrics> future;
-    future = _loadOrResolve(track, key, startEpoch, startKeyEpoch)
-        .whenComplete(() {
+    future =
+        _loadOrResolve(track, key, startEpoch, startKeyEpoch).whenComplete(() {
       if (identical(_inflight[key], future)) {
         _inflight.remove(key);
       }
@@ -395,8 +396,7 @@ class LyricsService {
 
     // Offline/restart cache: reuse persisted LRC before any network call.
     // Online-only Apple Music lyrics stay in memory and are never persisted.
-    if (!track.id.startsWith('local:') &&
-        !isOnlineOnlySource(track.source)) {
+    if (!track.id.startsWith('local:') && !isOnlineOnlySource(track.source)) {
       final disk = await _readDisk(key);
       if (isStale()) return _cache[key] ?? const SyncedLyrics();
       if (disk != null && disk.trim().isNotEmpty) {
@@ -416,8 +416,7 @@ class LyricsService {
       _cache[key] = result;
       _misses.remove(key);
       _trimCaches();
-      if (!track.id.startsWith('local:') &&
-          !isOnlineOnlySource(track.source)) {
+      if (!track.id.startsWith('local:') && !isOnlineOnlySource(track.source)) {
         final serialized = result.toLrc();
         if (serialized.trim().isNotEmpty) {
           unawaited(_writeDisk(key, serialized));
@@ -447,6 +446,9 @@ class LyricsService {
   /// memory without blocking playback or duplicating in-flight HTTP calls.
   Future<void> prefetch(Track track) async {
     if (track.id.isEmpty || track.id.startsWith('local:')) return;
+    // Apple Music is online-only and shared-account API calls must stay
+    // minimal; load lyrics on demand when the lyrics view is actually open.
+    if (isAppleMusicSource(track.source)) return;
     final data = await load(track);
     if (data.hasLyrics && hasNonLatinScript(data.plainText)) {
       await pronounce(track.id, data, source: track.source);
@@ -482,7 +484,11 @@ class LyricsService {
     final hasDeezerId = LyricsPayloads.deezerId(track.id).isNotEmpty;
     final seen = <String>{};
     final out = <LyricsProviderOption>[];
-    for (final id in [..._preferredProviders, ...defaultProviderIds, ...extraProviderIds]) {
+    for (final id in [
+      ..._preferredProviders,
+      ...defaultProviderIds,
+      ...extraProviderIds
+    ]) {
       if (!seen.add(id)) continue;
       if (id == 'deezer' && !hasDeezerId) continue;
       final option = providerOptionById(id);
@@ -550,8 +556,7 @@ class LyricsService {
     _pronunciationCache.remove(key);
     _translationCache.remove(key);
     _trimCaches();
-    if (!track.id.startsWith('local:') &&
-        !isOnlineOnlySource(track.source)) {
+    if (!track.id.startsWith('local:') && !isOnlineOnlySource(track.source)) {
       final serialized = chosen.toLrc();
       if (serialized.trim().isNotEmpty) {
         unawaited(_writeDisk(key, serialized));
@@ -633,7 +638,9 @@ class LyricsService {
         final laterCanWin = currentBest.rank != null &&
             currentBest.rank! < LyricTimingRank.ttml;
         final pendingCouldBeat = candidates.any(
-          (c) => !completed[c.index] && (c.index < currentBest.index || laterCanWin),
+          (c) =>
+              !completed[c.index] &&
+              (c.index < currentBest.index || laterCanWin),
         );
         if (!pendingCouldBeat) {
           finish(currentBest.lyrics);
@@ -655,9 +662,8 @@ class LyricsService {
           if (lyrics != null && (lyrics.hasLyrics || lyrics.isInstrumental)) {
             _providerCooldownUntil.remove(c.id);
             if (!closed) {
-              final rank = _preferBestTiming
-                  ? LyricsMatching.timingRank(lyrics)
-                  : null;
+              final rank =
+                  _preferBestTiming ? LyricsMatching.timingRank(lyrics) : null;
               final better = best == null ||
                   ((rank?.value ?? -1) > (best!.rank?.value ?? -1)) ||
                   ((rank?.value ?? -1) == (best!.rank?.value ?? -1) &&
@@ -922,7 +928,7 @@ class LyricsService {
       final lines = parseLrc(trimmed, totalDurationMs: track.durationMs);
       if (lines.isEmpty) return null;
       final hasWordTags =
-          RegExp(r'<\d+:\d{2}(?:[.:]\d{1,3})?>').hasMatch(trimmed);
+          RegExp(r'</?\d+:\d{2}(?:[.:]\d{1,3})?>').hasMatch(trimmed);
       return SyncedLyrics(
         lines: lines,
         isSynced: true,
@@ -975,7 +981,13 @@ class LyricsService {
 
   /// Fetches Apple's anonymous web catalog token (cached & coalesced across
   /// simultaneous lookups) for exact catalog ID resolution.
-  Future<String?> _getAppleToken(HttpClient client, {bool force = false}) async {
+  Future<String?> _getAppleToken(HttpClient client,
+      {bool force = false}) async {
+    // Shared-owner builds must not scrape or call Apple's web catalog in the
+    // background.
+    if (AppleMusicAuthService.hasSharedOwnerSession) {
+      return null;
+    }
     if (!force && _appleToken.isNotEmpty) return _appleToken;
     if (!force && _appleTokenInflight != null) return _appleTokenInflight;
     final future = () async {
@@ -1018,6 +1030,12 @@ class LyricsService {
     final known = track.appleMusicId.trim();
     if (known.isNotEmpty) return known;
 
+    // Shared-owner builds must not issue background Apple catalog requests
+    // from the built-in lyrics providers.
+    if (AppleMusicAuthService.hasSharedOwnerSession) {
+      return null;
+    }
+
     final title = cleanTitle(track.name);
     final artist = primaryArtist(track.artists);
     final query = artist.isNotEmpty ? '$title $artist' : title;
@@ -1056,13 +1074,15 @@ class LyricsService {
       final songIds = ((data['results'] as Map?)?['songs'] as Map?)?['data'];
       final resources = ((data['resources'] as Map?)?['songs']);
       if (songIds is! List || resources is! Map) return null;
-      final candidates = <({String id, String title, String artist, double dur})>[];
+      final candidates =
+          <({String id, String title, String artist, double dur})>[];
       for (final raw in songIds) {
         if (raw is! Map || raw['id'] == null) continue;
         final id = '${raw['id']}';
         final attrs = (resources[id] as Map?)?['attributes'];
         if (attrs is! Map) continue;
-        final candDur = ((attrs['durationInMillis'] as num?)?.toDouble() ?? 0) / 1000.0;
+        final candDur =
+            ((attrs['durationInMillis'] as num?)?.toDouble() ?? 0) / 1000.0;
         candidates.add((
           id: id,
           title: '${attrs['name'] ?? ''}',
@@ -1104,6 +1124,9 @@ class LyricsService {
     }
 
     // Fallback: keyless iTunes Search API.
+    if (AppleMusicAuthService.hasSharedOwnerSession) {
+      return null;
+    }
     final terms = <String>[if (artist.isNotEmpty) '$title $artist', title];
     for (final term in terms) {
       final res = await _getJson(
@@ -1121,7 +1144,8 @@ class LyricsService {
         fields: (m) {
           final candTitle = '${m['trackName'] ?? ''}';
           final candArtist = '${m['artistName'] ?? ''}';
-          final candDur = ((m['trackTimeMillis'] as num?)?.toDouble() ?? 0) / 1000.0;
+          final candDur =
+              ((m['trackTimeMillis'] as num?)?.toDouble() ?? 0) / 1000.0;
           return (
             title: candTitle,
             artist: candArtist,
@@ -1153,7 +1177,8 @@ class LyricsService {
       if (appleId == null || appleId.isEmpty) return null;
       final res = await _getResponse(
         client,
-        Uri.https('lyrics.paxsenix.org', '/apple-music/lyrics', {'id': appleId}),
+        Uri.https(
+            'lyrics.paxsenix.org', '/apple-music/lyrics', {'id': appleId}),
         timeout: const Duration(seconds: 12),
       );
       if (res.status == 404) return null;
@@ -1198,7 +1223,9 @@ class LyricsService {
       if (ttmlRes.status == 429) {
         throw const _ProviderUnavailable('HTTP 429', rateLimited: true);
       }
-      if (ttmlRes.status == 200 && ttmlRes.body != null && ttmlRes.body!.isNotEmpty) {
+      if (ttmlRes.status == 200 &&
+          ttmlRes.body != null &&
+          ttmlRes.body!.isNotEmpty) {
         final built = _build(ttmlRes.body!, 'Zarz-LRC', track);
         if (built != null && (built.hasLyrics || built.isInstrumental)) {
           return built;
@@ -1924,7 +1951,8 @@ class LyricsService {
             artist: rawArtist,
             durationSec: wantedDurSec,
           ).toDouble();
-          fallback.add((isrc: isrc, score: s - (diff.isFinite ? diff * 3.0 : 0.0)));
+          fallback
+              .add((isrc: isrc, score: s - (diff.isFinite ? diff * 3.0 : 0.0)));
         }
       }
       strict.sort((a, b) => a.diff.compareTo(b.diff));
@@ -1970,8 +1998,7 @@ class LyricsService {
     final fullTitle = track.name.trim();
     final simplified = LyricsMatching.simplifyTrack(fullTitle);
     final primary = primaryArtist(track.artists);
-    final durationSec =
-        track.durationMs > 0 ? track.durationMs / 1000.0 : 0.0;
+    final durationSec = track.durationMs > 0 ? track.durationMs / 1000.0 : 0.0;
     if (fullTitle.isEmpty) return null;
 
     final queryHasUrdu = _urduArabicRegex.hasMatch(fullTitle) ||
@@ -2115,9 +2142,16 @@ class LyricsService {
     }
 
     final stampRe = RegExp(r'\[(\d+):(\d{2})(?:[.:](\d{1,3}))?\]');
-    final wordTagRe = RegExp(r'<(\d+):(\d{2})(?:[.:](\d{1,3}))?>');
+    final wordTagRe = RegExp(r'</?(\d+):(\d{2})(?:[.:](\d{1,3}))?>');
+    final gluedCloseTagRe = RegExp(r'(?<=\S)</\d+:\d{2}(?:[.:]\d{1,3})?>(?=\S)');
     final bgLineRe = RegExp(r'^\[bg:\s*(.*)\]$', caseSensitive: false);
     final agentRe = RegExp(r'^(v[1-9]\d*):\s*', caseSensitive: false);
+
+    String stripWordTags(String text) => text
+        .replaceAll(gluedCloseTagRe, ' ')
+        .replaceAll(wordTagRe, '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
 
     final entries = <({
       int startMs,
@@ -2177,10 +2211,7 @@ class LyricsService {
     final out = <LyricLine>[];
     for (var i = 0; i < entries.length; i++) {
       final entry = entries[i];
-      final cleanText = entry.rawText
-          .replaceAll(wordTagRe, '')
-          .replaceAll(RegExp(r'\s+'), ' ')
-          .trim();
+      final cleanText = stripWordTags(entry.rawText);
 
       if (cleanText.isEmpty) {
         if (out.isNotEmpty && !out.last.isInstrumentalGap) {
@@ -2206,7 +2237,7 @@ class LyricsService {
           : (totalDurationMs > start ? totalDurationMs : start + 4500);
       final rawEnd = nextAnyStart > start ? nextAnyStart : start + 3500;
       final hasNextSpoken = i + 1 < entries.length &&
-          entries[i + 1].rawText.replaceAll(wordTagRe, '').trim().isNotEmpty;
+          stripWordTags(entries[i + 1].rawText).isNotEmpty;
 
       final hasWordTags = wordTagRe.hasMatch(entry.rawText);
       final int speakEnd;
@@ -2278,13 +2309,15 @@ class LyricsService {
   }
 
   static int? _findNextSpokenStart(
-    List<({
-      int startMs,
-      int order,
-      String rawText,
-      LyricRole role,
-      String? agentId,
-    })> entries,
+    List<
+            ({
+              int startMs,
+              int order,
+              String rawText,
+              LyricRole role,
+              String? agentId,
+            })>
+        entries,
     int fromIndex,
     RegExp wordTagRe,
   ) {
@@ -2368,12 +2401,18 @@ class LyricsService {
 
   List<LyricLine> _buildPlainLines(String raw) {
     final out = <LyricLine>[];
+    final wordTagRe = RegExp(r'</?\d+:\d{2}(?:[.:]\d{1,3})?>');
+    final gluedCloseTagRe = RegExp(r'(?<=\S)</\d+:\d{2}(?:[.:]\d{1,3})?>(?=\S)');
     final cleaned = raw
         .replaceAll('\r\n', '\n')
         .replaceAll('\r', '\n')
         .replaceAll(_controlNoiseRegex, '');
     for (final line in cleaned.split('\n')) {
-      final text = line.trim();
+      final text = line
+          .replaceAll(gluedCloseTagRe, ' ')
+          .replaceAll(wordTagRe, '')
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim();
       if (text.isEmpty) continue;
       out.add(LyricLine(startMs: 0, endMs: 0, text: text, words: const []));
     }

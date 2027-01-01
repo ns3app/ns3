@@ -134,9 +134,11 @@ ns3/
   track `source` first, then the legacy primary, then other matching providers.
   Exceptions and structured `{success:false}` results fall back; unsupported
   methods are skipped and cached per provider; repeated failures (default 3,
-  cooldown 30 s) open a per-provider/capability circuit breaker. Successful
-  maps/lists are recursively tagged with `source` when they carry an `id`,
-  preserving existing labels such as lyrics source names.
+  cooldown 30 s) open a per-provider/capability circuit breaker. Apple Music is
+  exempt from that breaker so its HTTP errors surface normally without a
+  client-side cooldown. Successful maps/lists are recursively tagged with
+  `source` when they carry an `id`, preserving existing labels such as lyrics
+  source names.
 - **Compatibility:** legacy `BackendClient` calls (`manifest()`, `settings()`,
   `initialize()`, `call()`) remain available, with settings keys routed to the
   extension that declares them. `file.download` keeps its progress-fraction
@@ -460,12 +462,16 @@ sign-in ke bina), build ke waqt owner session inject karein:
 
 1. Owner setup build (bina shared token) me Settings → ns3 Apple Music →
    Connect se apne Apple account se sign in karein, phir
-   **Owner: Export Session for Shared Build** tap karein. Ye
-   `Downloads/ns3-owner-secrets.json` likhta hai. Copy karne ke baad is file
-   ko device se delete kar dein; ismein owner token hota hai.
+   **Owner: Export Session for Shared Build** tap karein. Extension `1.1.3+`
+   export me active developer token bhi shamil karta hai jab available ho.
+   Ye app-private no-backup storage me `ns3-owner-secrets.json` likhta hai
+   (public Downloads/MediaStore me nahi). Export message me dikhaya gaya path
+   owner device ke local developer tooling se retrieve karke copy karein aur
+   phir app-private file delete kar dein; ismein owner token hota hai.
 2. Us file ko `app/owner_secrets.json` par copy karein (ya
    `app/owner_secrets.example.json` se manual banayein). File gitignored hai;
-   token chat, logs ya public settings me share na karein.
+   token chat, logs ya public settings me share na karein. Developer token
+   shamil karne se har user app launch par WebPlay token scraping kam hoti hai.
 3. `cd app && flutter build apk --release --dart-define-from-file=owner_secrets.json`
 
 Is build me `Connect` / `Reconnect` / owner export UI hide rehta hai aur sab
@@ -473,6 +479,39 @@ Apple streams bundled owner account se hote hain. Token expire hone par fresh
 token ke saath naya APK build karna hoga. Note: APK ke andar bundled token
 extract kiya ja sakta hai, isliye ye build sirf trusted distribution ke liye
 use karein.
+
+#### Rate limit aur account risk (zaroor padhein)
+
+- Apple Media Services terms ke mutabik Individual membership par ek waqt me
+  **1 device stream** aur Family membership par **max 6 devices** allowed hain.
+  Ek owner account ko bahut se unrelated users ke saath share karna terms ke
+  against hai; Apple account ko rate-limit/lock kar sakta hai, subscription
+  cancel kar sakta hai, ya token revoke kar sakta hai. Client code is fundamental
+  account risk ko khatam nahi kar sakta.
+- Extension `1.1.3+` + native player + Dart player me Apple rate-limit
+  cooldown ya client-side request lockout nahi hai: HTTP `429`/`403`/`503`
+  jaise Apple errors normal error ki tarah surface hote hain aur agla request
+  turant try ho sakta hai. Extension `1.1.3+` playback latency bhi kam karta
+  hai: resolved Apple media playlist native player ko sirf memory me pass hota
+  hai (master/media playlist dobara download nahi hoti), playback fast path
+  par storefront/account lookup nahi hota, boot par developer token prewarm
+  hota hai, aur native player ka start buffer 600ms hai. Apple credential
+  hosts (`apple.com`, `itunes.com`, `mzstatic.com`) proxy routing bypass karke
+  direct connect karte hain; preview fallback, proxy par `429` replay, Apple
+  tracks ke liye background metadata/lyrics prefetch, aur shared build me
+  direct Apple catalog lyrics lookups band hain. Storefront picker me common
+  Apple Music storefronts (India, Australia, Canada, EU, LATAM, SEA, etc.)
+  available hain, par playback still owner account/region entitlement par
+  depend karta hai. Runtime streaming fully on-device hai, isliye devices ke
+  beech global coordination nahi hota.
+- Public/multi-user distribution ke liye per-user ya family accounts, ya
+  properly licensed provider use karein. Shared-owner APK ko private/trusted
+  aur chhote group tak seemit rakhein; token rotate hone par rebuild karna
+  padega.
+- Region/rights refusal (`failureType=3077` / `status=-1002`) permanent maana
+  jata hai: native retries band rehte hain aur queue agla playable track try
+  kar sakti hai. Apple Music preview playback disabled hai aur offline
+  downloads/caching support nahi hai.
 
 Notes:
 

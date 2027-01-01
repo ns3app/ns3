@@ -21,6 +21,19 @@ class AppleMusicAuthService {
   static final String _sharedOwnerDeveloperToken =
       _sharedOwnerDeveloperTokenRaw.trim();
 
+  /// Raw Music User Tokens use Apple's "0." prefix and commonly end with "="
+  /// or "==" padding. Store them as a cookie string so the Apple extension
+  /// accepts any token shape, including older installed extension versions.
+  static String _storedTokenValue(String token) {
+    final trimmed = token.trim();
+    if (trimmed.isEmpty ||
+        trimmed.startsWith('media-user-token=') ||
+        trimmed.contains(';')) {
+      return trimmed;
+    }
+    return 'media-user-token=$trimmed';
+  }
+
   /// True when this build bundles the owner's Apple Music session so every
   /// user streams from that single account without signing in.
   static bool get hasSharedOwnerSession => _sharedOwnerToken.isNotEmpty;
@@ -31,7 +44,7 @@ class AppleMusicAuthService {
     if (_sharedOwnerToken.isEmpty) return;
     try {
       final overrides = <String, dynamic>{
-        'appleMediaUserToken': _sharedOwnerToken,
+        'appleMediaUserToken': _storedTokenValue(_sharedOwnerToken),
         // Always override so an old explicit developer token from a setup
         // build cannot shadow the shared build's token or auto-scraping.
         'appleDeveloperToken': _sharedOwnerDeveloperToken,
@@ -43,6 +56,17 @@ class AppleMusicAuthService {
         'apple',
         'shared owner session could not be applied',
       );
+    }
+  }
+
+  /// Best-effort early developer-token fetch so the first song does not wait
+  /// for Apple web-bundle scraping. Extension 1.1.3+ implements `prewarm`;
+  /// older versions simply return an unknown-method error which is ignored.
+  static Future<void> prewarm(BackendClient backend) async {
+    try {
+      await backend.callExtension(kAppleMusicSource, 'prewarm');
+    } catch (_) {
+      // Older extensions do not expose prewarm; first playback still works.
     }
   }
 
@@ -116,13 +140,67 @@ class AppleMusicAuthService {
     final userToken = await authorize(developerToken);
     final payload = await backend.updateExtensionSettings(
       kAppleMusicSource,
-      {'appleMediaUserToken': userToken},
+      {'appleMediaUserToken': _storedTokenValue(userToken)},
     );
+    await _verifyConnectedSession(backend);
     try {
       await ExtensionSettings.instance.load(backend);
     } catch (_) {
       // Derived app settings refresh is best-effort.
     }
     return payload is Map ? Map<String, dynamic>.from(payload) : null;
+  }
+
+  /// Verifies that Apple accepts the newly stored Music User Token before the
+  /// UI reports a successful connection. Older installed extensions without
+  /// `validateSession` are left as-is for backward compatibility.
+  static Future<void> _verifyConnectedSession(BackendClient backend) async {
+    dynamic result;
+    try {
+      result = await backend.callExtension(
+        kAppleMusicSource,
+        'validateSession',
+      );
+    } catch (error) {
+      AppLog.instance.warn(
+        'apple',
+        'session validation unavailable (${error.runtimeType})',
+      );
+      return;
+    }
+    if (result is! Map) {
+      AppLog.instance.warn('apple', 'session validation returned no result');
+      return;
+    }
+    final payload = Map<String, dynamic>.from(result);
+    if (payload['valid'] == true) {
+      final storefront = '${payload['storefront'] ?? ''}'.trim();
+      AppLog.instance.info(
+        'apple',
+        'session validated${storefront.isEmpty ? '' : ' storefront=$storefront'}',
+      );
+      return;
+    }
+    final status = payload['status'];
+    final rejected = payload['rejected'] == true;
+    final detail = '${payload['error'] ?? 'session check failed'}'.trim();
+    AppLog.instance.warn(
+      'apple',
+      'session validation failed rejected=$rejected status=$status',
+    );
+    if (rejected) {
+      try {
+        await backend.updateExtensionSettings(
+          kAppleMusicSource,
+          {'appleMediaUserToken': ''},
+        );
+      } catch (_) {
+        // Best-effort cleanup; the connection still fails below.
+      }
+    }
+    throw StateError(
+      'Apple Music did not accept the new session: '
+      '${detail.isEmpty ? 'session check failed' : detail}',
+    );
   }
 }

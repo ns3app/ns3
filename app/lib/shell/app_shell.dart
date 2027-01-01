@@ -18,6 +18,7 @@ import '../screens/settings_screen.dart';
 import '../services/app_log.dart';
 import '../services/artwork_palette.dart';
 import '../services/downloads_manager.dart';
+import '../services/extension_update_service.dart';
 import '../services/listening_rewind.dart';
 import '../services/player_controller.dart';
 
@@ -145,7 +146,9 @@ class _AppShellState extends State<AppShell>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     AppLog.instance.info('app', 'lifecycle: ${state.name}');
-    if (state != AppLifecycleState.resumed) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(ExtensionUpdateService.syncIfDue(widget.backend));
+    } else {
       unawaited(listeningRecorder.flush());
     }
   }
