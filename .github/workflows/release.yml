@@ -1,0 +1,219 @@
+name: Build Signed Release APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v1.0.0)
+        required: true
+        default: v1.0.0
+      title:
+        description: Release title
+        required: true
+        default: ns3 v1.0.0
+      draft:
+        description: Create as draft (do not publish live yet)
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: Build signed arm64 APK
+    runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: "28.2.13676358"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify signing secrets exist
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          test -n "$KS_B64" || { echo "Missing ANDROID_KEYSTORE_BASE64"; exit 1; }
+          test -n "$KS_PASS" || { echo "Missing ANDROID_KEYSTORE_PASSWORD"; exit 1; }
+          test -n "$KEY_ALIAS" || { echo "Missing ANDROID_KEY_ALIAS"; exit 1; }
+          test -n "$KEY_PASS" || { echo "Missing ANDROID_KEY_PASSWORD"; exit 1; }
+          echo "All Android signing secrets are configured."
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libclang-dev clang binutils
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "ndk;28.2.13676358"
+
+      - name: Export ANDROID_NDK_HOME
+        run: |
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Set up Rust (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Build Rust runtime (arm64-v8a)
+        working-directory: backend
+        run: |
+          cargo ndk -t arm64-v8a \
+            -o ../app/android/app/src/main/jniLibs \
+            build --release
+          SO="../app/android/app/src/main/jniLibs/arm64-v8a/libns3_core.so"
+          ls -lh "$SO"
+          readelf -d "$SO" | grep -E "RELACOUNT|NEEDED"
+          RELA=$(readelf -d "$SO" | awk '/RELACOUNT/{print $NF}')
+          echo "RELACOUNT=$RELA"
+          test -n "$RELA" && test "$RELA" -ge 10000
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Configure release signing keystore
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          KS_PATH="$RUNNER_TEMP/ns3-release.jks"
+          printf '%s' "$KS_B64" | base64 --decode > "$KS_PATH"
+          chmod 600 "$KS_PATH"
+          {
+            echo "storePassword=$KS_PASS"
+            echo "keyPassword=$KEY_PASS"
+            echo "keyAlias=$KEY_ALIAS"
+            echo "storeFile=$KS_PATH"
+          } > app/android/key.properties
+          chmod 600 app/android/key.properties
+
+      - name: Build signed release APK
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build apk --release --target-platform android-arm64
+
+      - name: Verify APK signature, integrity, and extension-free packaging
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          SRC="app/build/app/outputs/flutter-apk/app-release.apk"
+          OUT_APK="ns3-${TAG}-arm64.apk"
+          cp -f "$SRC" "$OUT_APK"
+          sha256sum "$OUT_APK" > "${OUT_APK}.sha256"
+          cat "${OUT_APK}.sha256"
+          ls -lh "$OUT_APK"
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+          CERT_OUT=$("$APKSIGNER" verify --print-certs "$OUT_APK")
+          echo "$CERT_OUT"
+          echo "$CERT_OUT" | grep -q "CN=ns3" || { echo "APK is not signed with ns3 release key!"; exit 1; }
+          if echo "$CERT_OUT" | grep -qi "Android Debug"; then
+            echo "APK is debug-signed!"
+            exit 1
+          fi
+
+          python3 - << PY
+          import os, subprocess, tempfile, zipfile
+          apk = "$OUT_APK"
+          with zipfile.ZipFile(apk) as z:
+              names = z.namelist()
+              exts = [n for n in names if n.endswith(".ns3ext")]
+              assert len(exts) == 0, f"Unexpected bundled extensions: {exts}"
+              fonts = [n for n in names if "assets/fonts/" in n]
+              assert len(fonts) == 10, f"Expected 10 fonts, got {len(fonts)}"
+              assert "lib/arm64-v8a/libflutter.so" in names
+              libapp = z.read("lib/arm64-v8a/libapp.so")
+              assert b"https://raw.githubusercontent.com/ns3app/ns3-extensions/main/registry.json" in libapp
+              so_bytes = z.read("lib/arm64-v8a/libns3_core.so")
+          with tempfile.TemporaryDirectory() as d:
+              so_path = os.path.join(d, "libns3_core.so")
+              with open(so_path, "wb") as f:
+                  f.write(so_bytes)
+              out = subprocess.check_output(["readelf", "-d", so_path], text=True)
+              rela = None
+              for line in out.splitlines():
+                  if "RELACOUNT" in line or "NEEDED" in line:
+                      print(line)
+                  if "RELACOUNT" in line:
+                      rela = int(line.split()[-1])
+              assert rela is not None and rela >= 10000, f"Bad RELACOUNT in APK: {rela}"
+          print("SIGNED_RELEASE_APK_VERIFIED_OK")
+          PY
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ns3-${{ inputs.tag }}-arm64
+          retention-days: 7
+          path: |
+            ns3-${{ inputs.tag }}-arm64.apk
+            ns3-${{ inputs.tag }}-arm64.apk.sha256
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          TITLE: ${{ inputs.title }}
+          AS_DRAFT: ${{ inputs.draft }}
+        run: |
+          APK="ns3-${TAG}-arm64.apk"
+          SHA="${APK}.sha256"
+          NOTES_FILE="$RUNNER_TEMP/release_notes.md"
+          cat > "$NOTES_FILE" <<EOF
+          ## ns3 ${TAG}
+
+          Signed Android \`arm64-v8a\` release APK for **ns3** (by Issan Naik).
+
+          - Extensions sync automatically from \`ns3app/ns3-extensions\` (zero extensions bundled in the APK).
+          - Includes word-synced lyrics (with ELRC closing-tag fix), artwork carousel transitions, roaming background shapes, and AMOLED Settings refinements.
+
+          Verify integrity with \`${SHA}\`.
+          EOF
+          sed -i 's/^          //' "$NOTES_FILE"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" "$SHA" --clobber
+            if [ "$AS_DRAFT" = "true" ]; then
+              gh release edit "$TAG" --title "$TITLE" --notes-file "$NOTES_FILE" --draft=true
+            else
+              gh release edit "$TAG" --title "$TITLE" --notes-file "$NOTES_FILE" --draft=false --latest
+            fi
+          else
+            if [ "$AS_DRAFT" = "true" ]; then
+              gh release create "$TAG" "$APK" "$SHA" --title "$TITLE" --notes-file "$NOTES_FILE" --draft --target "${GITHUB_SHA}"
+            else
+              gh release create "$TAG" "$APK" "$SHA" --title "$TITLE" --notes-file "$NOTES_FILE" --latest --target "${GITHUB_SHA}"
+            fi
+          fi
+
+      - name: Clean up signing keystore and properties
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/ns3-release.jks" app/android/key.properties

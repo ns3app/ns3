@@ -3,7 +3,12 @@
   const latestEl = document.getElementById("latest");
   const olderSection = document.getElementById("older");
   const olderList = document.getElementById("olderList");
-  const releasesPage = "https://github.com/ns3app/ns3/releases";
+  const launchAtMs = Date.parse("2027-01-01T12:00:00+05:30");
+  const releaseTag = "v1.0.0";
+  const directApkName = "ns3-" + releaseTag + "-arm64.apk";
+  const directApkUrl = "https://github.com/ns3app/ns3/releases/download/" + releaseTag + "/" + directApkName;
+  let countdownTimer = null;
+  let pollTimer = null;
 
   function esc(value) {
     return String(value).replace(/[&<>"']/g, function (char) {
@@ -46,7 +51,7 @@
     if (!assets.length) return '<p class="loading">No APK files are attached to this release.</p>';
     const rows = assets.map(function (asset) {
       const detail = detailed ? size(asset.size) + " · " + count(asset.download_count) + " downloads · " + asset.name : size(asset.size);
-      return '<li><a href="' + esc(asset.browser_download_url) + '"><span class="ms">download</span>' + esc(label(asset.name)) + ' <small>' + esc(detail) + "</small></a></li>";
+      return '<li><a href="' + esc(asset.browser_download_url) + '" download="' + esc(asset.name) + '" data-direct-apk="1"><span class="ms">download</span>' + esc(label(asset.name)) + ' <small>' + esc(detail) + "</small></a></li>";
     }).join("");
     return '<ul class="files">' + rows + "</ul>";
   }
@@ -79,9 +84,9 @@
     return output.join("");
   }
   function renderDownloadRows(assets) {
-    if (!assets.length) return '<ul><li class="loading">No APK files are attached. <a href="' + releasesPage + '">View the release on GitHub</a>.</li></ul>';
+    if (!assets.length) return '<ul><li><a href="' + esc(directApkUrl) + '" download="' + esc(directApkName) + '" data-direct-apk="1"><span class="ms">android</span><span><b>arm64 APK</b><small>Direct download · ' + esc(directApkName) + '</small></span><span class="ms go">download</span></a></li></ul>';
     return '<ul>' + assets.map(function (asset) {
-      return '<li><a href="' + esc(asset.browser_download_url) + '"><span class="ms">android</span><span><b>' + esc(label(asset.name)) + '</b><small>' + esc(size(asset.size)) + " · " + esc(count(asset.download_count)) + " downloads · " + esc(asset.name) + '</small></span><span class="ms go">download</span></a></li>';
+      return '<li><a href="' + esc(asset.browser_download_url) + '" download="' + esc(asset.name) + '" data-direct-apk="1"><span class="ms">android</span><span><b>' + esc(label(asset.name)) + '</b><small>' + esc(size(asset.size)) + " · " + esc(count(asset.download_count)) + " downloads · " + esc(asset.name) + '</small></span><span class="ms go">download</span></a></li>';
     }).join("") + "</ul>";
   }
   function renderLatest(release) {
@@ -118,25 +123,109 @@
         (release.body ? '<div class="md">' + markdown(release.body) + "</div>" : "") + "</div></details>";
     }).join("");
   }
+  function triggerDirectDownload(url, filename) {
+    const link = document.createElement("a");
+    link.href = url;
+    link.setAttribute("download", filename);
+    link.rel = "noopener";
+    link.style.display = "none";
+    document.body.appendChild(link);
+    link.click();
+    setTimeout(function () { link.remove(); }, 0);
+  }
+  if (latestEl) {
+    latestEl.addEventListener("click", function (event) {
+      const anchor = event.target.closest("a[data-direct-apk]");
+      if (!anchor) return;
+      event.preventDefault();
+      triggerDirectDownload(anchor.href, anchor.getAttribute("download") || directApkName);
+    });
+  }
+  if (olderList) {
+    olderList.addEventListener("click", function (event) {
+      const anchor = event.target.closest("a[data-direct-apk]");
+      if (!anchor) return;
+      event.preventDefault();
+      triggerDirectDownload(anchor.href, anchor.getAttribute("download") || directApkName);
+    });
+  }
+  function pad2(n) { return String(Math.max(0, n)).padStart(2, "0"); }
+  function renderCountdown(ms) {
+    const total = Math.max(0, Math.ceil(ms / 1000));
+    const days = Math.floor(total / 86400);
+    const hours = Math.floor((total % 86400) / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const seconds = total % 60;
+    const daysBox = days > 0 ? '<div class="cd-box"><span class="cd-num">' + pad2(days) + '</span><span class="cd-lbl">Days</span></div>' : "";
+    latestEl.innerHTML =
+      '<div class="latest">' +
+        '<div class="latest-top"><h2>' + esc(releaseTag) + '</h2><span class="pill pre">Launching at 12:00 PM IST</span></div>' +
+        '<div class="countdown" role="timer" aria-live="off">' +
+          '<div class="cd-grid' + (days > 0 ? " has-days" : "") + '">' +
+            daysBox +
+            '<div class="cd-box"><span class="cd-num">' + pad2(hours) + '</span><span class="cd-lbl">Hours</span></div>' +
+            '<div class="cd-box"><span class="cd-num">' + pad2(minutes) + '</span><span class="cd-lbl">Minutes</span></div>' +
+            '<div class="cd-box"><span class="cd-num">' + pad2(seconds) + '</span><span class="cd-lbl">Seconds</span></div>' +
+          '</div>' +
+          '<p class="cd-note">Signed arm64 Android APK unlocks automatically here for direct download at 12:00 PM IST.</p>' +
+        '</div>' +
+      '</div>';
+  }
   async function load() {
     try {
       const response = await fetch("https://api.github.com/repos/" + repo + "/releases?per_page=12", {
         headers: { Accept: "application/vnd.github+json" }
       });
-      if (!response.ok) throw new Error("GitHub returned " + response.status);
-      return await response.json();
+      if (!response.ok) return { error: response.status, releases: null };
+      return { error: null, releases: await response.json() };
     } catch (_) {
-      latestEl.innerHTML = '<p class="loading">Could not load releases right now. <a href="' + releasesPage + '" target="_blank" rel="noreferrer">Open ns3 releases on GitHub</a>.</p>';
-      return null;
+      return { error: "network", releases: null };
     }
   }
-  load().then(function (releases) {
-    if (!releases) return;
-    if (!releases.length) {
-      latestEl.innerHTML = '<p class="loading">No releases found yet. <a href="' + releasesPage + '">Check GitHub Releases</a>.</p>';
-      return;
-    }
-    renderLatest(releases[0]);
-    renderOlder(releases.slice(1));
-  });
+  function fetchAndRender() {
+    load().then(function (result) {
+      if (result.releases && result.releases.length) {
+        if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+        renderLatest(result.releases[0]);
+        renderOlder(result.releases.slice(1));
+        return;
+      }
+      if (result.releases && result.releases.length === 0) {
+        // Draft release has not been flipped live yet; avoid showing a 404 link.
+        latestEl.innerHTML =
+          '<div class="latest">' +
+            '<div class="latest-top"><h2>' + esc(releaseTag) + '</h2><span class="pill pre">Going live…</span></div>' +
+            '<p class="loading">Publishing ' + esc(releaseTag) + ' — direct signed APK download unlocks automatically in a moment.</p>' +
+          '</div>';
+        if (!pollTimer) {
+          pollTimer = setTimeout(function () { pollTimer = null; fetchAndRender(); }, 10000);
+        }
+        return;
+      }
+      latestEl.innerHTML =
+        '<div class="latest">' +
+          '<div class="latest-top"><h2>' + esc(releaseTag) + '</h2><span class="pill pre">Going live</span></div>' +
+          '<ul class="dl grouped"><li class="os"><span class="os-name">Android</span>' + renderDownloadRows([]) + '</li></ul>' +
+          '<p class="cd-note">Checking release status automatically…</p>' +
+        '</div>';
+      if (!pollTimer) {
+        pollTimer = setTimeout(function () { pollTimer = null; fetchAndRender(); }, 15000);
+      }
+    });
+  }
+  if (launchAtMs - Date.now() > 0) {
+    renderCountdown(launchAtMs - Date.now());
+    countdownTimer = setInterval(function () {
+      const left = launchAtMs - Date.now();
+      if (left <= 0) {
+        clearInterval(countdownTimer);
+        countdownTimer = null;
+        fetchAndRender();
+        return;
+      }
+      renderCountdown(left);
+    }, 1000);
+  } else {
+    fetchAndRender();
+  }
 })();
